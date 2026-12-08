@@ -7,10 +7,12 @@ hint; --no-direct-ip (inet_aton forms) and an allow list (default deny; a name a
 --no-ipv6-targets (getaddrinfo and --dns-own: localhost connects over IPv4, ::1 refused); --allow-dest beats the
 loopback class for one address only; recursion: a CONNECT to the server's own non-loopback address (and to 0.0.0.0, ::)
 is refused even with --allow-private, and with --allow-self a nested Wisp handshake runs through it (skipped when the
-box has no non-loopback IPv4 address); metrics refuse_policy."""
+box has no non-loopback IPv4 address); metrics refuse_policy.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py)."""
 import base64, os, socket, struct, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hostlag import Lag  # 60.74 4.5: "at once" is a time bound plus the measured host lag
+import v2mode  # --v2: finalwisp v2 (drops --allow-embedded-v4, metrics key names)
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 P, E = BASE, BASE + 1
@@ -42,7 +44,7 @@ threading.Thread(target=uecho, daemon=True).start()
 D = tempfile.mkdtemp(prefix="fw-policy-")
 def start(*args, host="127.0.0.1"):
     log = open(os.path.join(D, f"srv{time.monotonic_ns()}.log"), "w+")
-    p = subprocess.Popen([BIN, str(P), "--host", host, "--log-level", "debug", "--metrics-interval", "1", *args], stdout=log, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(v2mode.args([BIN, str(P), "--host", host, "--log-level", "debug", "--metrics-interval", "1", *args]), stdout=log, stderr=subprocess.STDOUT)
     p.logf, p.host = log, host
     for _ in range(100):
         if "capabilities:" in srvlog(p) or p.poll() is not None: break
@@ -55,6 +57,7 @@ def stop(p):
     try: p.wait(10)
     except subprocess.TimeoutExpired: p.kill(); p.wait()
 def metric(p, key):
+    key = v2mode.key(key)
     time.sleep(1.2)
     vals = [l for l in srvlog(p).splitlines() if "ev=metrics" in l]
     for kv in (vals[-1].split() if vals else []):

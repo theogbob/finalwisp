@@ -11,8 +11,11 @@ works, lines are dropped and counted (ev=log_dropped, metric log_dropped).
 60.35 --log-streams (without --log-conns): a TCP echo stream with exact up/down and dst, a request-rule refusal
 (stream_refused rule=ports), an escaped host, an address-class refusal after DNS (rule=private), 0x42 dns_fail, a UDP
 stream's datagram and byte counts, a long refused host cut (host_len), wsproxy lines (sid=0: connect_fail, target_close),
-no conn_close lines; with --log-level warn no stream lines."""
+no conn_close lines; with --log-level warn no stream lines.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py): v2 has no --log-conns / --log-streams, so it checks
+the default output, --log-level, the debug detail lines and an echo under a stalled stderr, then stops."""
 import base64, os, re, socket, struct, subprocess, sys, tempfile, threading, time
+import v2mode
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 P, E = BASE, BASE + 1
@@ -125,6 +128,24 @@ ok("ev=conn_" not in t and "ev=stream_" not in t and "listening on" in t and "\n
 ok("capabilities:" not in t and "finalwisp: start:" not in t and max(len(l) for l in t.splitlines()) <= 200,
    f"default: no detail line (60.60: it is a debug line); longest line {max(len(l) for l in t.splitlines())}")
 ok(t.startswith("finalwisp listening on ws://127.0.0.1:%d/\n" % P) and "\x1b" not in t, "default: the first line is the listening line; no colour in a file")
+
+if v2mode.V2:
+    v2mode.skip("--log-conns / --log-streams lines, the refusal-flood lines and the stalled-stderr line counts (dropped in v2)")
+    p = start("--log-level", "warn", "--real-ip-header", "x-real-ip", probe=True); stop(p); t = srvlog(p)
+    ok("warning: --real-ip-header" in t and "listening on" not in t and "capabilities:" not in t and "\n  threads" not in t and "hint:" not in t,
+       "warn: warnings only")
+    ok(t.count("\n") == 1, f"warn: a warning is one line in a file ({t!r})")
+    p = start("--log-level", "error", "--real-ip-header", "x-real-ip", probe=True); stop(p); t = srvlog(p)
+    ok(t.strip() == "", f"error: nothing ({t[:200]!r})")
+    p = start("--log-level", "debug"); stop(p); t = srvlog(p)
+    ok("\nfinalwisp: start: " in t and "\nfinalwisp: capabilities: " in t and "\n  preset        none\n" in t,
+       "debug: the start block and the two detail lines (start, capabilities)")
+    v2mode.skip("debug: the `kernel:` detail line (v1 wording)")
+    p = start("--threads", "1", "--log-level", "debug", "--metrics-interval", "1", stderr=subprocess.PIPE)
+    c = Conn(); ok(c.echo(100_000), "stderr nobody reads: echo still works (a full pipe: metrics.py case 5)"); c.s.close()
+    stop(p)
+    print("DONE" if fails == 0 else f"FAILED {fails}", flush=True)
+    sys.exit(1 if fails else 0)
 
 # 2. --log-conns
 p = start("--threads", "2", "--log-conns", "--max-streams-per-conn", "1")

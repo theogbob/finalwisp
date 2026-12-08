@@ -810,10 +810,43 @@ sid = 0x31
 s.sendall(frame(0x2, b"\x01" + struct.pack("<I", sid) + b"\x01" + struct.pack("<H", ECHO_PORT) + b"127.0.0.1"))
 time.sleep(0.05)
 body = os.urandom(10 << 20)
-threading.Thread(target=lambda: s.sendall(big_frame(b"\x02" + struct.pack("<I", sid) + body)), daemon=True).start()
-got = recv_wisp_data(s, sid, len(body), timeout=20)
+wire = memoryview(big_frame(b"\x02" + struct.pack("<I", sid) + body))
+# Single-threaded nonblocking duplex pump: OpenSSL SSL* is not thread-safe for concurrent SSL_read/SSL_write.
+import select
+s.setblocking(False)
+sent, buf, got, end, want_w = 0, bytearray(), bytearray(), time.time() + 20, False
+while len(got) < len(body) and time.time() < end:
+    pending = TLS and s.pending() > 0
+    rlist, wlist = [s], ([s] if sent < len(wire) or want_w else [])
+    r, w, _ = select.select(rlist, wlist, [], 0 if pending else max(0.01, end - time.time()))
+    want_w = False
+    if w and sent < len(wire):
+        try:
+            sent += s.send(wire[sent:sent + 65536])
+        except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError):
+            pass
+    if r or pending:
+        try:
+            d = s.recv(1 << 16)
+            if not d: break
+            buf += d
+        except (BlockingIOError, ssl.SSLWantReadError):
+            pass
+        except ssl.SSLWantWriteError:
+            want_w = True
+    while len(buf) >= 2:
+        ln = buf[1] & 0x7f; hl = 2
+        if ln == 126:
+            if len(buf) < 4: break
+            ln = struct.unpack(">H", buf[2:4])[0]; hl = 4
+        elif ln == 127:
+            if len(buf) < 10: break
+            ln = struct.unpack(">Q", buf[2:10])[0]; hl = 10
+        if len(buf) < hl + ln: break
+        p = bytes(buf[hl:hl + ln]); del buf[:hl + ln]
+        if p[0] == 0x02 and struct.unpack("<I", p[1:5])[0] == sid: got += p[5:]
 s.close()
-ok(got == body, f"one 10 MiB DATA frame (bigger than rbuf) echoed intact ({len(got)} bytes)")
+ok(bytes(got) == body, f"one 10 MiB DATA frame (bigger than rbuf) echoed intact ({len(got)} bytes)")
 
 # 20. 60.05 H6: a v2 client that rejects the server's INFO sends CLOSE(0, reason) and closes the WebSocket
 #     (protocol.md handshake): the server answers with a clean WS close 1000, not 1002 (base-1).

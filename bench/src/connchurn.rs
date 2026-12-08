@@ -8,8 +8,23 @@ use super::*;
 
 const ITER_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
-/// closing sockets per loop at most (fds: loops x this; 10x10 = 1600)
-const CLOSERS_PER_LOOP: usize = 16;
+// FD budget for connchurn: each loop holds up to `plan.closers + 1` sockets concurrently
+// (e.g. 10x10 = 100 loops x 65 = 6500 fds). `run.rs` validates loops * (closers + 1) against RLIMIT_NOFILE.
+
+pub(super) struct ConnChurnResult {
+    pub ops: u64,
+    pub errors: u64,
+    pub close_errors: u64,
+    pub close_timeouts: u64,
+    pub hist: Histogram<u64>,
+    pub ok: usize,
+    pub errk: ErrKinds,
+}
+
+enum CloseErr {
+    Timeout,
+    Error(String),
+}
 
 /// One whole frame from rbuf (reading more when needed): (opcode, payload).
 async fn frame(sock: &mut crate::tls::Sock, rbuf: &mut BytesMut) -> Result<(u8, BytesMut), String> {
@@ -37,8 +52,8 @@ fn close_code(p: &[u8]) -> u16 {
     if p.len() >= 2 { u16::from_be_bytes([p[0], p[1]]) } else { 0 }
 }
 
-/// One connection up to the echo + the client close frame: Ok((latency in us, socket, buffer)) for `close`.
-async fn one(plan: &Plan, mg: &mut MaskGen) -> Result<(u64, crate::tls::Sock, BytesMut), String> {
+/// One connection up to the echo: Ok((latency in us, socket, buffer, client close frame)) for `close`.
+async fn one(plan: &Plan, mg: &mut MaskGen) -> Result<(u64, crate::tls::Sock, BytesMut, Vec<u8>), String> {
     let t0 = Instant::now();
     let (mut sock, mut rbuf) = ws::connect(&plan.url, plan.tls.as_ref(), None).await.map_err(|e| format!("connect/upgrade: {e}"))?;
     // Wisp v1: the server opens with CONTINUE on stream 0 (initial credit).
@@ -81,43 +96,86 @@ async fn one(plan: &Plan, mg: &mut MaskGen) -> Result<(u64, crate::tls::Sock, By
     let lat = t0.elapsed().as_micros() as u64;
     out.clear();
     ws::push_frame(&mut out, OP_CLOSE, &[&1000u16.to_be_bytes()], 0, mg.next());
-    let _ = sock.write_all(&out).await; // after the measured part: a failure here only ends the connection
-    Ok((lat, sock, rbuf))
+    Ok((lat, sock, rbuf, out))
 }
 
-/// The closing half, off the loop's path: read past the server's close frame until its TCP FIN (TLS: after
-/// close_notify), so the server closes TCP first, as RFC 6455 asks; this keeps TIME_WAIT off the client's
-/// ephemeral ports (cross-host runs would run out of them). finalwisp closes kTLS sockets from a 100 ms
-/// linger tick, so waiting inline would measure that tick, not the connection cost.
-async fn close(mut sock: crate::tls::Sock, mut rbuf: BytesMut) {
-    let _ = tokio::time::timeout(CLOSE_WAIT, async {
-        while frame(&mut sock, &mut rbuf).await.is_ok() {}
-        let _ = sock.wait_tcp_eof().await;
+/// The closing half, off the loop's path: send the client close frame and read past the server's close frame
+/// until its TCP FIN (TLS: after close_notify), so the server closes TCP first, as RFC 6455 asks; this keeps
+/// TIME_WAIT off the client's ephemeral ports (cross-host runs would run out of them). Servers with a kTLS drain
+/// tick (e.g. finalwisp v2's 5 ms two-sample drain tick) close off-path, so waiting inline would measure drain
+/// latency rather than connection setup/echo throughput. Returns Err on close timeout or I/O/protocol error so
+/// close failures are counted rather than discarded.
+async fn close(mut sock: crate::tls::Sock, mut rbuf: BytesMut, close_frame: Vec<u8>) -> Result<(), CloseErr> {
+    tokio::time::timeout(CLOSE_WAIT, async {
+        sock.write_all(&close_frame).await.map_err(|e| CloseErr::Error(format!("send close: {e}")))?;
+        loop {
+            match frame(&mut sock, &mut rbuf).await {
+                Ok((OP_CLOSE, _)) => break,
+                Ok(_) => {}
+                Err(e) if e == "eof" => break,
+                Err(e) => return Err(CloseErr::Error(format!("close frame: {e}"))),
+            }
+        }
+        sock.wait_tcp_eof().await.map_err(|e| CloseErr::Error(format!("close tcp eof: {e}")))?;
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap_or(Err(CloseErr::Timeout))
 }
 
-/// Runs the measurement; returns (completed connections, errors, latency histogram, loops with >= 1 success,
-/// errors by kind).
-pub(super) async fn run(plan: Arc<Plan>, loops: usize, measure_start: Instant, end: Instant) -> (u64, u64, Histogram<u64>, usize, ErrKinds) {
+fn tally_close(
+    res: Option<Result<Result<(), CloseErr>, tokio::task::JoinError>>,
+    close_errors: &mut u64,
+    close_timeouts: &mut u64,
+    close_printed: &AtomicU64,
+    loop_idx: usize,
+) {
+    let print = |msg: String| {
+        if close_printed.fetch_add(1, Relaxed) < MAX_PRINTED_ERRORS {
+            eprintln!("wbench close error: {msg}");
+        }
+    };
+    match res {
+        Some(Ok(Ok(()))) | None => {}
+        Some(Ok(Err(CloseErr::Timeout))) => {
+            *close_timeouts += 1;
+            print(format!("connchurn loop {loop_idx}: close timeout ({} s)", CLOSE_WAIT.as_secs()));
+        }
+        Some(Ok(Err(CloseErr::Error(e)))) => {
+            *close_errors += 1;
+            print(format!("connchurn loop {loop_idx}: {e}"));
+        }
+        Some(Err(e)) => {
+            *close_errors += 1;
+            print(format!("connchurn loop {loop_idx}: close task join error: {e}"));
+        }
+    }
+}
+
+/// Runs the measurement; returns completed connections, request errors, close errors/timeouts,
+/// latency histogram, loops with >= 1 success, and request errors by kind.
+pub(super) async fn run(plan: Arc<Plan>, loops: usize, measure_start: Instant, end: Instant) -> ConnChurnResult {
     let sh = Arc::new(Shared { window: OnceLock::new(), printed: AtomicU64::new(0), go_at: OnceLock::new() }); // only err() is used here;
+    let close_printed = Arc::new(AtomicU64::new(0));
+    let max_closers = plan.closers.max(1);
     let mut handles = Vec::with_capacity(loops);
     for i in 0..loops {
-        let (plan, sh) = (plan.clone(), sh.clone());
+        let (plan, sh, close_printed) = (plan.clone(), sh.clone(), close_printed.clone());
         handles.push(tokio::spawn(async move {
             let mut mg = MaskGen::new(0x9E37_79B9u32.wrapping_mul(i as u32 + 1));
-            let (mut ops, mut errors, mut hist, mut any_ok) = (0u64, 0u64, new_hist(), false);
+            let (mut ops, mut errors, mut close_errors, mut close_timeouts) = (0u64, 0u64, 0u64, 0u64);
+            let (mut hist, mut any_ok) = (new_hist(), false);
             let mut errk = ErrKinds::default();
             let mut closing = tokio::task::JoinSet::new();
             while Instant::now() < end {
-                while closing.len() >= CLOSERS_PER_LOOP {
-                    closing.join_next().await;
+                while closing.len() >= max_closers {
+                    tally_close(closing.join_next().await, &mut close_errors, &mut close_timeouts, &close_printed, i);
                 }
                 let r = tokio::time::timeout(ITER_TIMEOUT, one(&plan, &mut mg)).await.unwrap_or_else(|_| Err("timeout (10 s)".into()));
                 let done = Instant::now();
                 match r {
-                    Ok((us, sock, rbuf)) => {
-                        closing.spawn(close(sock, rbuf));
+                    Ok((us, sock, rbuf, close_frame)) => {
+                        closing.spawn(close(sock, rbuf, close_frame));
                         any_ok = true;
                         if done >= measure_start && done < end {
                             ops += 1;
@@ -133,17 +191,22 @@ pub(super) async fn run(plan: Arc<Plan>, loops: usize, measure_start: Instant, e
                     }
                 }
             }
-            while closing.join_next().await.is_some() {}
-            (ops, errors, hist, any_ok, errk)
+            while let Some(res) = closing.join_next().await {
+                tally_close(Some(res), &mut close_errors, &mut close_timeouts, &close_printed, i);
+            }
+            (ops, errors, close_errors, close_timeouts, hist, any_ok, errk)
         }));
     }
-    let (mut ops, mut errors, mut hist, mut ok) = (0u64, 0u64, new_hist(), 0usize);
+    let (mut ops, mut errors, mut close_errors, mut close_timeouts) = (0u64, 0u64, 0u64, 0u64);
+    let (mut hist, mut ok) = (new_hist(), 0usize);
     let mut errk = ErrKinds::default();
     for h in handles {
-        match tokio::time::timeout_at((end + ITER_TIMEOUT + Duration::from_secs(5)).into(), h).await {
-            Ok(Ok((o, e, hh, any, ek))) => {
+        match tokio::time::timeout_at((end + ITER_TIMEOUT + CLOSE_WAIT + Duration::from_secs(5)).into(), h).await {
+            Ok(Ok((o, e, ce, ct, hh, any, ek))) => {
                 ops += o;
                 errors += e;
+                close_errors += ce;
+                close_timeouts += ct;
                 errk.merge(&ek);
                 let _ = hist.add(&hh);
                 ok += any as usize;
@@ -154,5 +217,5 @@ pub(super) async fn run(plan: Arc<Plan>, loops: usize, measure_start: Instant, e
             }
         }
     }
-    (ops, errors, hist, ok, errk)
+    ConnChurnResult { ops, errors, close_errors, close_timeouts, hist, ok, errk }
 }

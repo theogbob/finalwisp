@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """60.78 G02: tables of bench/showpair.py runs: finalwisp against each competitor, paired by round.
 
-usage: bench/showpair-tables.py LABEL=DIR[@ARM] [LABEL=DIR[@ARM] ...] [--check REPORT.md]
+usage: bench/showpair-tables.py LABEL=DIR[@ARM] [LABEL=DIR[@ARM] ...] [--check REPORT.md] [--partial]
 DIR = a showpair OUT_DIR pulled from a box (raw.jsonl, meta.jsonl; md5.txt of the kit beside them). @ARM pairs every
 other arm against ARM instead of the run's --ref (the ratios are then ARM / X).
 Per box and cell, for each competitor X: the rounds where finalwisp and X both have a valid run in the latest complete
@@ -9,7 +9,11 @@ attempt of the round (all arms with the same run_id) are the pairs; wispsuite.st
 paired Hodges-Lehmann ratio finalwisp / X, its 90 % CI, p and the verdict seen from finalwisp (WIN = finalwisp faster,
 LOSS = slower, tie = not significant and finalwisp not more than 5 % slower, watch / unclear as stats.py).
 A failed run of X (did not start, exited, no result, moved nothing) drops its pair and is counted in "X failed";
-it is never a win. --check: every table printed must appear byte for byte in REPORT.md (exit 1 if not)."""
+it is never a win. --check: every table printed must appear byte for byte in REPORT.md (exit 1 if not).
+Strict by default (v2 Phase 2, audit-step5 section 2): a competitor gets a verdict only with ALL planned pairs (one per
+round of meta.jsonl); fewer pairs (a failed run of either arm, an unfinished round) print "no verdict (k/R pairs ...)",
+so a partial run can never show a WIN or LOSS. Tables of complete runs are unchanged byte for byte.
+--partial: the pre-v2 rule (a verdict from 2 pairs on), only to re-check reports written with it."""
 import json, os, sys
 from collections import defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +38,7 @@ def load(d):
     return raw, meta, md5
 
 
-def pairs(raw, servers, ref):
+def pairs(raw, servers, ref, strict=False):
     """{cell: {X: (x_vals, fw_vals, x_fail_kinds, fw_fail, n_rounds, press)}} over the latest complete attempt per round"""
     by = defaultdict(lambda: defaultdict(dict))  # (cell, round) -> run_id -> server -> rec
     for r in raw:
@@ -59,8 +63,11 @@ def pairs(raw, servers, ref):
                 pr += bool(a.get("tcp_press") or a.get("tcp_press_frac")) + bool(b.get("tcp_press") or b.get("tcp_press_frac"))
                 if "error" in a or "error" in b:
                     continue
-                xe += a.get("errors") or 0
-                fe += b.get("errors") or 0
+                ae, be = a.get("errors") or 0, b.get("errors") or 0
+                xe += ae
+                fe += be
+                if strict and (ae > 0 or be > 0 or not ((a.get("value") or 0) > 0) or not ((b.get("value") or 0) > 0)):
+                    continue
                 xv.append(a["value"])
                 fv.append(b["value"])
             out[cell][x] = (xv, fv, dict(xf), ff, len(rs), pr, xe, fe)
@@ -71,7 +78,7 @@ def fmt_ci(c):
     return f"[{c[0]:.3f}, {c[1]:.3f}]" if c else "-"
 
 
-def box_table(label, d):
+def box_table(label, d, partial=False):
     d, _, ref_over = d.partition("@")  # DIR@NAME: pair against arm NAME instead of the run's reference
     raw, meta, md5 = load(d)
     m = dict(meta[0])
@@ -82,7 +89,8 @@ def box_table(label, d):
     incomplete = []
     fwname = os.path.basename(m.get("fw") or "") or "finalwisp"
     servers, ref = m["servers"], m["ref"]
-    pp = pairs(raw, servers, ref)
+    has_done = os.path.exists(os.path.join(d, "DONE"))
+    pp = pairs(raw, servers, ref, strict=not partial)
     others = [s for s in servers if s != ref]
     lines = [f"### {label}: {m['cpu']}, {m['nproc']} CPUs, Linux {m['kernel']}",
              (f"reference arm here: {m['ref']} (ratios {m['ref']} / X); " if m["ref"] != meta[0]["ref"] else "") +
@@ -105,12 +113,14 @@ def box_table(label, d):
             incomplete.append(f"{LABEL.get(cell, cell)} {nr}/{m['rounds']} rounds")
         for x in others:
             xv, fv, xf, ff, nr, pr, xe, fe = pp[cell][x]
-            c = stats.compare(xv, fv) if len(xv) >= 2 else None
+            strict_ok = partial or (has_done and len(xv) >= m["rounds"])
+            c = stats.compare(xv, fv) if (strict_ok and len(xv) >= (2 if partial else m["rounds"])) else None
             fail = "; ".join(f"X failed {k} ({e})" for e, k in sorted(xf.items()))
             ffs = (f"; finalwisp failed {ff}" if ff else "") + (f"; X wbench errors {xe}" if xe else "") + (
                 f"; finalwisp wbench errors {fe}" if fe else "") + (f"; P {pr}" if pr else "")
             if c is None:
-                row.append(f"no verdict ({len(xv)} pairs{'; ' + fail if fail else ''}{ffs})")
+                got = f"{len(xv)}" if partial else (f"{len(xv)}/{m['rounds']}" + ("; no DONE" if not has_done else ""))
+                row.append(f"no verdict ({got} pairs{'; ' + fail if fail else ''}{ffs})")
                 verdicts[x] = "none"
             else:
                 row.append(f"{c['ratio']:.2f} {fmt_ci(c['ci90'])} {c['verdict']} n={c['n']}{'; ' + fail if fail else ''}{ffs}")
@@ -133,14 +143,15 @@ def box_table(label, d):
 
 
 def main(argv):
-    check = None
+    check, partial = None, "--partial" in argv
+    argv = [x for x in argv if x != "--partial"]
     if "--check" in argv:
         i = argv.index("--check")
         check = argv[i + 1]
         argv = argv[:i] + argv[i + 2:]
     if not argv:
         sys.exit(__doc__)
-    tables = [box_table(*a.split("=", 1)) for a in argv]
+    tables = [box_table(*a.split("=", 1), partial=partial) for a in argv]
     text = "\n".join(tables)
     if check:
         rep = open(check).read()

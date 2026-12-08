@@ -23,6 +23,9 @@ finalwisp --upstream http://user:secret@proxy.example.com:3128
 - UDP streams are refused, because neither proxy type carries them here. TLS to the proxy (`https://`) is not
   supported.
 - `--connect-timeout` covers the whole setup: the connect to the proxy, its handshake and its connect to the target.
+- Optional `--upstream-pipeline` (with `socks5://` or `socks5h://`) sends the SOCKS5 greeting, optional username/password
+  auth, and `CONNECT` request in a single write, cutting proxy setup latency from 4 RTTs to 2 RTTs on compatible
+  SOCKS5 servers.
 
 Tested with microsocks, OpenSSH `ssh -D`, tinyproxy (with Basic auth), squid and Tor.
 

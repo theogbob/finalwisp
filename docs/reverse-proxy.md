@@ -25,7 +25,7 @@ finalwisp still sees the real address of each client.
 
    ```sh
    curl https://wisp.example.com/
-   # finalwisp: this is a Wisp server
+   # finalwisp/2.0.0: this is a Wisp server
    ```
 
 Clients then connect to `wss://wisp.example.com/`.
@@ -43,8 +43,9 @@ rest of this page explains each part and the other setups:
 ## What matters with any proxy
 
 The usual setup: nginx or Caddy terminates TLS on port 443 and forwards to finalwisp on `127.0.0.1:6001`. Use it to
-share port 443 with a website, or when the kernel has no TLS support. The cost is speed: the proxy copies every byte
-through user space, while finalwisp's own TLS path stays in the kernel.
+share port 443 with a website behind an HTTP/2 reverse proxy. For maximum performance when sharing port 443 with Caddy
+or nginx, consider fronting them with finalwisp's built-in TLS and `--sni-passthrough` + `--sni-alpn-split` instead
+(see [Built-in TLS: sharing port 443](tls.md#sharing-port-443-with-a-website)).
 
 Two things matter with any proxy:
 
@@ -208,7 +209,8 @@ wisp.example.com {
 - A second finalwisp on the same path refuses to start (a `PATH.lock` file beside the socket is locked). A socket left
   behind by a crash is replaced. A clean shutdown removes the socket.
 - The TCP listener stays on. Keep it on `127.0.0.1` if only the proxy should reach finalwisp.
-- Download caps, dead-peer detection and built-in TLS do not apply to Unix socket clients.
+- Built-in TLS does not apply to Unix socket clients (the Unix socket always speaks plain `ws://`, even when the TCP
+  listener uses `--tls-cert`).
 
 ## PROXY protocol behind a TCP load balancer
 

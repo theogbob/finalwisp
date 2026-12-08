@@ -7,8 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   build:
@@ -18,10 +17,13 @@ jobs:
     steps:
       - name: tools
         run: |
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git file curl ca-certificates nodejs >/dev/null
-          dpkg-query -W -f='${Package} ${Version}\n' libc6-dev gcc-15 binutils
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang git file curl ca-certificates nodejs dpkg-dev >/dev/null
+          dpkg-query -W -f='${Package} ${Version}\n' libc6-dev gcc-15 clang binutils
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: rust (pinned by rust-toolchain.toml)
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"  # the workspace is not owned by the container user
@@ -36,6 +38,11 @@ jobs:
           case "$GITHUB_REF" in refs/tags/*) ver=$GITHUB_REF_NAME ;; *) ver=g$(git rev-parse --short=10 HEAD) ;; esac
           bench/package.sh "$ver" pkg
           cp server/target/x86_64-unknown-linux-gnu/release/BUILDINFO pkg/
+          # Corresponding Ubuntu glibc source for the linked static libc.a (LGPL-2.1 section 6)
+          gver=$(dpkg-query -W -f='${source:Version}' libc6-dev)
+          mkdir -p /tmp/glibc-src
+          (cd /tmp/glibc-src && apt-get source --download-only "glibc=$gver")
+          tar -cf "pkg/glibc-source-${gver}.tar" -C /tmp/glibc-src .
       - uses: actions/upload-artifact@v7
         with:
           name: release
@@ -45,11 +52,16 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     env:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: release
@@ -59,8 +71,17 @@ jobs:
           # the CHANGELOG.md section of this tag (from "## <tag>" to the next "## ")
           awk -v t="## $TAG" '$0 == t {on=1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "finalwisp $TAG" > notes.md
-          gh release create "$TAG" --draft --verify-tag --title "finalwisp $TAG" --notes-file notes.md \
-            pkg/*.tar.gz pkg/SHA256SUMS pkg/BUILDINFO
+          if is_draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
+            if [ "$is_draft" != "true" ]; then
+              echo "release.yml: release $TAG is already published; refusing to overwrite" >&2
+              exit 1
+            fi
+            gh release edit "$TAG" --title "finalwisp $TAG" --notes-file notes.md
+            gh release upload "$TAG" --clobber pkg/*.tar.gz pkg/glibc-source-*.tar pkg/SHA256SUMS pkg/BUILDINFO
+          else
+            gh release create "$TAG" --draft --verify-tag --title "finalwisp $TAG" --notes-file notes.md \
+              pkg/*.tar.gz pkg/glibc-source-*.tar pkg/SHA256SUMS pkg/BUILDINFO
+          fi
       - name: container image (ghcr.io)
         run: |
           image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')

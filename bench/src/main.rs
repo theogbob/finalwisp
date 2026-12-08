@@ -32,6 +32,22 @@ pub enum TargetMode {
     Reply,
 }
 
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
+pub enum SourceMode {
+    /// Userspace buffer write loop (default).
+    Copy,
+    /// Non-copying Linux sendfile() from a >=256 MiB distinct-page backing file.
+    Sendfile,
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
+pub enum SinkMode {
+    /// Userspace buffer read loop (default).
+    Copy,
+    /// Zero-copy Linux recv(MSG_TRUNC | MSG_DONTWAIT) kernel discard.
+    Trunc,
+}
+
 /// 80.04 --rate arrival gaps
 #[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
 pub enum Arrival {
@@ -97,6 +113,21 @@ enum Cmd {
         /// 60.15 T06: byte integrity mode for `run --verify` (source/sink only): numbered pattern, END handshake.
         #[arg(long)]
         verify: bool,
+        /// Source transfer mode (non-verify source only): copy (default) or sendfile (>=256 MiB distinct pages).
+        #[arg(long, value_enum, default_value_t = SourceMode::Copy)]
+        source_mode: SourceMode,
+        /// Shorthand for --source-mode sendfile.
+        #[arg(long)]
+        sendfile: bool,
+        /// Sink receive mode (non-verify sink only): copy (default) or trunc (Linux recv MSG_TRUNC discard).
+        #[arg(long, value_enum, default_value_t = SinkMode::Copy)]
+        sink_mode: SinkMode,
+        /// Shorthand for --sink-mode trunc.
+        #[arg(long)]
+        discard_sink: bool,
+        /// Optional TCP port serving one-line JSON cumulative counters (cum_in, cum_out, conns) on connect.
+        #[arg(long)]
+        stats_port: Option<u16>,
     },
     /// Wisp v1 load generator.
     Run(Box<RunArgs>), // boxed: RunArgs is large (clippy::large_enum_variant)
@@ -199,6 +230,17 @@ pub struct RunArgs {
     /// true, frames_down null).
     #[arg(long)]
     pub counts: bool,
+    /// Max concurrent closer tasks per connchurn loop (default 64).
+    #[arg(long, default_value_t = 64)]
+    pub closers: usize,
+    /// Optional host:port of `wbench target --stats-port` to sample target cum_in/cum_out at window edges
+    /// and reconcile delivered upload bytes.
+    #[arg(long)]
+    pub target_stats: Option<String>,
+    /// Optional `CTL_FIFO,ACK_FIFO` paths for `perf stat/record -D -1 --control fifo:CTL,ACK`:
+    /// wbench sends `enable` at measure_start (after warmup) and `disable` at window end.
+    #[arg(long)]
+    pub perf_ctl: Option<String>,
 }
 
 /// Longest --duration / --warmup: 30 days (soak runs are hours). Larger values would overflow Instant + Duration.
@@ -232,12 +274,41 @@ fn runtime(threads: usize) -> tokio::runtime::Runtime {
     b.enable_all().build().expect("tokio runtime")
 }
 
+/// Raise RLIMIT_NOFILE soft limit up to hard limit (best effort) and return current soft limit.
+pub fn raise_nofile() -> Option<u64> {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return None;
+    }
+    if rl.rlim_cur < rl.rlim_max {
+        let desired = libc::rlimit { rlim_cur: rl.rlim_max, rlim_max: rl.rlim_max };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &desired) } == 0 {
+            rl.rlim_cur = rl.rlim_max;
+        }
+    }
+    Some(rl.rlim_cur)
+}
+
 fn main() {
+    let _ = raise_nofile();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Target { port, mode, chunk, bind, report, threads, verify } => {
+        Cmd::Target { port, mode, chunk, bind, report, threads, verify, source_mode, sendfile, sink_mode, discard_sink, stats_port } => {
+            let src_mode = if sendfile { SourceMode::Sendfile } else { source_mode };
+            let snk_mode = if discard_sink { SinkMode::Trunc } else { sink_mode };
+            let cfg = target::TargetCfg {
+                bind,
+                port,
+                mode,
+                chunk: chunk.max(1),
+                report,
+                verify,
+                source_mode: src_mode,
+                sink_mode: snk_mode,
+                stats_port,
+            };
             let rt = runtime(threads);
-            if let Err(e) = rt.block_on(target::serve(&bind, port, mode, chunk.max(1), report, verify)) {
+            if let Err(e) = rt.block_on(target::serve(cfg)) {
                 eprintln!("target: {e}");
                 std::process::exit(1);
             }

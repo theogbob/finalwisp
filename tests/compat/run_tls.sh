@@ -1,10 +1,12 @@
 #!/bin/bash
 # 20.13 / 40.04 TLS test runner: wss:// wisp-js suite (incl. 2x64 MiB download = splice through kTLS),
 # 40.03 adversarial suite over TLS, 40.04 TLS adversarial + openssl s_client matrix, 40.05 nonces, 40.09 extras.
-# usage: tests/compat/run_tls.sh [FINALWISP_BINARY] [PORT]   (needs: `tls` kernel module loaded, node, python3, openssl)
+# usage: tests/compat/run_tls.sh [FINALWISP_BINARY] [PORT] [--v1|--v2]   (needs: `tls` kernel module loaded, node, python3, openssl)
+# --v1: finalwisp v1.x compat mode; default (and --v2) targets finalwisp v2 via tls_extras.py (tests/compat/v2mode.py).
 set -u
 cd "$(dirname "$0")/../.."
-BIN=${1:-server/target/release/finalwisp}; PORT=${2:-7650}; NODE=${NODE:-node}
+BIN=${1:-server/target/release/finalwisp}; PORT=${2:-7650}; NODE=${NODE:-node}; V2=${3:-}
+case "$V2" in ""|--v1|--v2) ;; *) echo "FAIL run_tls: third argument $V2 (--v1, --v2, or none)"; exit 2 ;; esac
 # 80.03: WST_TLS_PART=k/5 runs one part of the sections on a server of its own (wst compat --shards tls=5): 1 = wisp-js over
 # wss (3 runs) + tls_nonce, 2..4 = adversarial.py --tls with WST_CASES=1/3..3/3, 5 = tls_adversarial + tls_extras.
 # Unset: every section, as before.
@@ -49,7 +51,7 @@ echo "== tls_nonce.py (40.05)"; timeout 60 python3 tests/compat/tls_nonce.py "$P
 fi
 if part 5/5; then
 echo "== tls_extras.py (40.09: SNI, SIGHUP reload, close_notify, KeyUpdate, cipher order; ports PORT+1..PORT+3)"
-timeout 200 python3 tests/compat/tls_extras.py "$BIN" $((PORT + 1)) | awk '/^PASS/{n++; next} {print} END{print "passed: " n+0}'  # no `|| true`: it would reset PIPESTATUS (review r1)
+timeout 200 python3 tests/compat/tls_extras.py "$BIN" $((PORT + 1)) $V2 | awk '/^PASS/{n++; next} {print} END{print "passed: " n+0}'  # no `|| true`: it would reset PIPESTATUS (review r1)
 [ "${PIPESTATUS[0]}" = 0 ] || rc=1
 fi
 echo "run_tls: $([ $rc = 0 ] && echo ALL PASS || echo FAILURES)"; exit $rc

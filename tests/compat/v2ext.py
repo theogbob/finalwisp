@@ -2,10 +2,11 @@
 # Starts its own finalwisp servers and a TCP echo target; raw sockets + openssl CLI (ed25519 signing).
 # usage: python3 v2ext.py BIN BASEPORT     (uses BASEPORT .. BASEPORT+9)
 import base64, hashlib, os, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import v2mode
 from hostlag import judged  # 60.78 T1: the brute-force p99 is judged on a run whose host lag stayed low
 
 BIN, BASE = sys.argv[1], int(sys.argv[2])
-P_AUTH, P_KEY, P_BOTH, P_NONE, P_MOTD, P_NOUDP, ECHO = BASE, BASE + 1, BASE + 2, BASE + 3, BASE + 4, BASE + 5, BASE + 9
+P_AUTH, P_KEY, P_BOTH, P_NONE, P_MOTD, P_NOUDP, P_NOMOTD, ECHO = BASE, BASE + 1, BASE + 2, BASE + 3, BASE + 4, BASE + 5, BASE + 6, BASE + 9
 MOTD = "hello from finalwisp \u2713"
 fails = 0
 def ok(c, m):
@@ -60,6 +61,8 @@ serve(P_BOTH, "--auth-file", path("users"), "--cert-auth-key", path("a.pub"), "-
 serve(P_NONE)
 serve(P_MOTD, "--motd", MOTD)
 serve(P_NOUDP, "--no-udp", "--auth-file", path("users"))
+if v2mode.V2:
+    serve(P_NOMOTD, "--no-motd", "--no-server-header")
 time.sleep(0.4)
 for p in procs:
     if p.poll() is not None:
@@ -159,11 +162,42 @@ def expect_open(w, what, echo_check=True):
     ok(good, f"{what} -> CONTINUE(0, 128)" + (" + echo stream works" if echo_check else ""))
     w.s.close()
 
-# ---- 1. no flags: byte-identical to pre-20.18 (INFO 2.0, no extensions; v1 gets CONTINUE)
-w = WS(P_NONE); ok(w.msg() == (2, b"\x05\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x00"), "no flags: v2 INFO is exactly 05 00000000 02 00 + UDP record 01 00000000 (pre-20.18 bytes)")
-w.send(info(rec(0x02, b"\xff"))); expect_open(w, "no flags: malformed records ignored (not inspected)", False)
-w = WS(P_NONE, None); ok(w.msg() == (2, CONT), "no flags: header-less client gets CONTINUE (v1)")
-w = WS(P_NOUDP); ok(parse_info(w.msg()[1])[1] == {2: b"\x01"}, "--no-udp + auth: INFO = password only (no 0x01)"); w.s.close()
+# ---- 1. no flags: default MOTD + Server header in v2 (or byte-identical pre-20.18 in --v1 / --no-motd)
+def plain_get(port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=3)
+    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    out = b""
+    while True:
+        d = s.recv(4096)
+        if not d: break
+        out += d
+    s.close()
+    return out
+
+if v2mode.V2:
+    w = WS(P_NONE); ver, ex = parse_info(w.msg()[1])
+    def_motd = ex.get(4, b"")
+    ok(ver == b"\x02\x00" and set(ex) == {1, 4} and def_motd.startswith(b"finalwisp/") and len(def_motd) > len(b"finalwisp/"),
+       f"no flags: v2 INFO carries UDP 0x01 + default versioned MOTD 0x04 ({def_motd!r})")
+    ok(b"\r\nServer: " + def_motd in w.head, "no flags: HTTP 101 includes Server: finalwisp/<ver> header")
+    w.send(info(rec(0x02, b"\xff"))); expect_open(w, "no flags: malformed records ignored (not inspected)", False)
+    g200 = plain_get(P_NONE)
+    ok(g200.startswith(b"HTTP/1.1 200 OK\r\n") and (b"\r\nServer: " + def_motd + b"\r\n") in g200 and g200.endswith(def_motd + b": this is a Wisp server\n"),
+       "no flags: HTTP 200 includes Server: finalwisp/<ver> header and versioned banner")
+    w = WS(P_NOMOTD)
+    ok(w.msg() == (2, b"\x05\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x00") and b"Server:" not in w.head,
+       "--no-motd --no-server-header: exact pre-20.18 INFO bytes and no Server header")
+    w.s.close()
+    g200_off = plain_get(P_NOMOTD)
+    ok(b"Server:" not in g200_off and g200_off.endswith(b"finalwisp: this is a Wisp server\n"),
+       "--no-server-header: HTTP 200 omits Server header and version banner")
+    w = WS(P_NONE, None); ok(w.msg() == (2, CONT), "no flags: header-less client gets CONTINUE (v1)")
+    w = WS(P_NOUDP); ok(parse_info(w.msg()[1])[1] == {2: b"\x01", 4: def_motd}, "--no-udp + auth: INFO = password + default MOTD (no 0x01)"); w.s.close()
+else:
+    w = WS(P_NONE); ok(w.msg() == (2, b"\x05\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x00"), "no flags: v2 INFO is exactly 05 00000000 02 00 + UDP record 01 00000000 (pre-20.18 bytes)")
+    w.send(info(rec(0x02, b"\xff"))); expect_open(w, "no flags: malformed records ignored (not inspected)", False)
+    w = WS(P_NONE, None); ok(w.msg() == (2, CONT), "no flags: header-less client gets CONTINUE (v1)")
+    w = WS(P_NOUDP); ok(parse_info(w.msg()[1])[1] == {2: b"\x01"}, "--no-udp + auth: INFO = password only (no 0x01)"); w.s.close()
 
 # ---- 2. MOTD only
 w = WS(P_MOTD); ver, ex = parse_info(w.msg()[1])
@@ -252,7 +286,7 @@ expect_close(handshake(P_KEY, rec(2, pw("alice", "s3cret"))), 0xc2, "password to
 
 # ---- 6. both methods (password file + two key files)
 w = WS(P_BOTH); ex = parse_info(w.msg()[1])[1]; w.s.close()
-ok(set(ex) == {1, 2, 3}, "both: INFO advertises 0x01, 0x02 and 0x03")
+ok(set(ex) == ({1, 2, 3, 4} if v2mode.V2 else {1, 2, 3}), "both: INFO advertises 0x01, 0x02, 0x03" + (" and default MOTD 0x04" if v2mode.V2 else ""))
 expect_open(handshake(P_BOTH, rec(2, pw("alice", "s3cret"))), "both: password alone")
 expect_open(key_handshake(P_BOTH, "b"), "both: second key file")
 expect_close(handshake(P_BOTH, rec(2, pw("alice", "nope"))), 0xc0, "both: wrong password")

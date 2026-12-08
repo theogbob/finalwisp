@@ -4,8 +4,10 @@ Cases: --max-conns 3 on --threads 4 (with and without --balance): 3 upgraded con
 accept; closing one makes room; 50 rounds of open/close leave no reservation behind (the 4th is still refused when 3
 are open). --max-streams-per-conn 2: the 3rd CONNECT gets CLOSE 0x49, the connection and both streams keep working,
 and a stream end (client CLOSE, target close) frees the slot. The metrics line shows refuse_conns / refuse_limit /
-conns_reserved. 60.39 --stream-rate-per-dest / -minute: one table for all threads, 0x49, both buckets, metrics and log."""
+conns_reserved. 60.39 --stream-rate-per-dest / -minute: one table for all threads, 0x49, both buckets, metrics and log.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py)."""
 import base64, os, socket, struct, subprocess, sys, tempfile, threading, time
+import v2mode  # --v2: finalwisp v2 (no --balance, no per-dest rate, v2 metrics names)
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 ECHO = BASE + 3
@@ -29,7 +31,7 @@ threading.Thread(target=acceptor, daemon=True).start()
 D = tempfile.mkdtemp(prefix="fw-limits-")
 def start(port, *args):
     log = open(os.path.join(D, f"srv{port}.log"), "w+")
-    p = subprocess.Popen([BIN, str(port), "--allow-loopback", "--log-level", "debug", "--metrics-interval", "1", *args], stdout=log, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(v2mode.args([BIN, str(port), "--allow-loopback", "--log-level", "debug", "--metrics-interval", "1", *args]), stdout=log, stderr=subprocess.STDOUT)
     p.logf = log
     for _ in range(100):
         try:
@@ -119,6 +121,7 @@ def refused(port):
         return True  # a timeout (a server that accepted and hung) is not a refusal: it propagates and fails the test
 
 def metric(p, key):
+    key = v2mode.key(key)
     vals = [l for l in srvlog(p).splitlines() if "ev=metrics" in l]
     if not vals: return None
     for kv in vals[-1].split():
@@ -127,6 +130,8 @@ def metric(p, key):
 
 # --max-conns 3, with and without --balance
 for i, extra in enumerate([[], ["--balance"]]):
+    if extra and v2mode.V2:
+        v2mode.skip("--max-conns with --balance (v2 has one accept coordinator and no --balance)"); continue
     port = BASE + i
     p = start(port, "--threads", "4", "--max-conns", "3", *extra)
     tag = "balance" if extra else "plain"
@@ -151,8 +156,12 @@ for i, extra in enumerate([[], ["--balance"]]):
     ok(not leak and refused(port), f"{tag}: 50 open/close rounds leave no reservation behind (still 3 + refused)")
     for w in ws: w.close()
     time.sleep(1.3)
-    ok(metric(p, "conns_reserved") == "0" and metric(p, "conns_max") == "3" and int(metric(p, "refuse_conns") or 0) >= 2,
-       f"{tag}: metrics conns_reserved=0 conns_max=3 refuse_conns>=2 ({metric(p, 'conns_reserved')}, {metric(p, 'refuse_conns')})")
+    if v2mode.V2:
+        ok(int(metric(p, "refuse_conns") or 0) >= 2, f"{tag}: metrics refuse_max_conns>=2 ({metric(p, 'refuse_conns')})")
+        v2mode.skip(f"{tag}: metrics conns_reserved / conns_max (v1 reservation counters; the 50 rounds above check the release)")
+    else:
+        ok(metric(p, "conns_reserved") == "0" and metric(p, "conns_max") == "3" and int(metric(p, "refuse_conns") or 0) >= 2,
+           f"{tag}: metrics conns_reserved=0 conns_max=3 refuse_conns>=2 ({metric(p, 'conns_reserved')}, {metric(p, 'refuse_conns')})")
     stop(p)
 
 # --max-streams-per-conn 2
@@ -185,6 +194,10 @@ time.sleep(1.3)
 ok(int(metric(p, "refuse_limit") or 0) == 2, f"metrics refuse_limit=2 ({metric(p, 'refuse_limit')})")
 w.close(); stop(p)
 
+if v2mode.V2:
+    v2mode.skip("--stream-rate-per-dest / --stream-rate-per-dest-minute (dropped in v2)")
+    print(f"limits: {fails} failures")
+    sys.exit(1 if fails else 0)
 # 60.39 --stream-rate-per-dest 3/3 --stream-rate-per-dest-minute 5 on --threads 4 (port BASE+2 again): one table for every
 # thread (one CONNECT on each of 4 connections: the 4th is refused wherever it lands); a refusal spends nothing
 p = start(port, "--threads", "4", "--stream-rate-per-dest", "3/3", "--stream-rate-per-dest-minute", "5", "--log-streams")

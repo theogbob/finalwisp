@@ -5,8 +5,11 @@ Cases: v1 TCP4 / TCP6 / UNKNOWN, v2 with a TLV, LOCAL (the real peer), per-IP ch
 outside --proxy-protocol-from reset at accept, no header / junk reset, a header in two segments, a partial header reset
 after 4-6 s, PROXY then TLS, the unix listener with PROXY, a header source in --trusted-proxy (its X-Forwarded-For is
 walked), --balance, --log-conns names the header's client, counters and conns=0 after, SIGTERM with a header still
-missing, the startup refusals, the 0.0.0.0/0 warning and the capability line."""
+missing, the startup refusals, the 0.0.0.0/0 warning and the capability line.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py): no --log-conns lines; the --balance case runs on v2's
+4 workers without the flag."""
 import base64, os, re, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import v2mode
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 D = tempfile.mkdtemp(prefix="fw-pp-")
@@ -45,7 +48,7 @@ ECHO, BL = serve(echo), serve(blast)
 class Srv:
     def __init__(self, *args, wrap=()):
         self.logf = open(os.path.join(D, f"srv{time.monotonic_ns()}.log"), "w+")
-        self.p = subprocess.Popen([*wrap, BIN, str(BASE), "--allow-loopback", "--log-level", "debug", *args], stdout=self.logf, stderr=subprocess.STDOUT)
+        self.p = subprocess.Popen(v2mode.args([*wrap, BIN, str(BASE), "--allow-loopback", "--log-level", "debug", *args]), stdout=self.logf, stderr=subprocess.STDOUT)
         for _ in range(200):
             if "capabilities:" in self.log() or self.p.poll() is not None: break
             time.sleep(0.05)
@@ -173,12 +176,15 @@ m = kv(s)
 ok(int(m["pp_ok"]) >= 5 and int(m["pp_local"]) == 1 and int(m["pp_bad"]) >= 2 and int(m["pp_refused"]) >= 1 and int(m["pp_timeout"]) >= 1
    and int(m["refuse_ip_conns"]) >= 2, "counters (pp_local: the admitted LOCAL only; the refused UNKNOWN is not in pp_ok)", " ".join(f"{k}={m[k]}" for k in ("pp_ok", "pp_local", "pp_bad", "pp_timeout", "pp_refused", "refuse_ip_conns")))
 ok(m["conns"] == "0", "nothing left counted after the clients closed", m["conns"])
-log = s.log()
-ok(re.search(r"ev=conn_close .* ip=1\.1\.1\.1 ", log) is not None, "--log-conns: the header's client is the ip")
-ok(re.search(r"ev=conn_refused .* ip=127\.0\.0\.2 why=protocol_error", log) is not None, "--log-conns: the refused source")
-ok(re.search(r"ev=conn_refused .* why=hs_timeout", log) is not None, "--log-conns: the header timeout")
-ok(re.search(r"ev=conn_refused .* ip=1\.1\.1\.1 why=limit", log) is not None, "--log-conns: a per-IP refusal after the header names the header's client")
-ok(not re.search(r"ev=conn_refused .* why=client_close", log), "--log-conns: no line for a connection closed before its header (health checks)")
+if v2mode.V2:
+    v2mode.skip("--log-conns lines for PROXY clients (dropped in v2; the counters above cover them)")
+else:
+    log = s.log()
+    ok(re.search(r"ev=conn_close .* ip=1\.1\.1\.1 ", log) is not None, "--log-conns: the header's client is the ip")
+    ok(re.search(r"ev=conn_refused .* ip=127\.0\.0\.2 why=protocol_error", log) is not None, "--log-conns: the refused source")
+    ok(re.search(r"ev=conn_refused .* why=hs_timeout", log) is not None, "--log-conns: the header timeout")
+    ok(re.search(r"ev=conn_refused .* ip=1\.1\.1\.1 why=limit", log) is not None, "--log-conns: a per-IP refusal after the header names the header's client")
+    ok(not re.search(r"ev=conn_refused .* why=client_close", log), "--log-conns: no line for a connection closed before its header (health checks)")
 s.stop()
 
 # ---- PROXY then TLS: the header is consumed exactly, the ClientHello stays for rustls / kTLS
@@ -193,17 +199,19 @@ ok(outcome(lambda: Wisp(tcp_sock(), pre=pp1("10.1.1.2"), xff="9.9.9.9")) == "429
 b = Wisp(tcp_sock(), pre=pp1("6.6.6.6"), xff="7.7.7.7")
 ok(outcome(lambda: Wisp(tcp_sock(), pre=pp1("6.6.6.6"), xff="8.8.8.8")) in ("reset", "closed"), "an untrusted header source: its XFF ignored, charged as itself")
 a.close(); b.close(); time.sleep(0.5)
-ok(re.search(r"ev=conn_close .* ip=9\.9\.9\.9 via=10\.1\.1\.1 ", s.log()) is not None, "--log-conns: ip=9.9.9.9 via=10.1.1.1")
+if v2mode.V2: v2mode.skip("--log-conns: ip=9.9.9.9 via=10.1.1.1 (dropped in v2)")
+else: ok(re.search(r"ev=conn_close .* ip=9\.9\.9\.9 via=10\.1\.1\.1 ", s.log()) is not None, "--log-conns: ip=9.9.9.9 via=10.1.1.1")
 s.stop()
 
 # ---- --balance: the hand-over happens at accept, the owner waits for the header
 s = Srv("--threads", "4", "--balance", *FROM, "--metrics-interval", "1")
+bal = "4 workers (v2: no --balance)" if v2mode.V2 else "--balance"
 ws_ = []
 for i in range(8):
     ws_.append(Wisp(tcp_sock(), pre=pp1(f"20.0.0.{i + 1}")))
-ok(all(w.echo_ok() for w in ws_), "--balance: 8 PROXY clients served")
+ok(all(w.echo_ok() for w in ws_), f"{bal}: 8 PROXY clients served")
 for w in ws_: w.close()
-ok(kv(s)["conns"] == "0", "--balance: conns back to 0")
+ok(kv(s)["conns"] == "0", f"{bal}: conns back to 0")
 s.stop()
 
 # ---- the unix listener with PROXY (HAProxy send-proxy-v2 to unix@): the header's source is the client
@@ -214,7 +222,8 @@ ok(outcome(lambda: Wisp(unix_sock())) in ("reset", "closed"), "unix: no header: 
 w = Wisp(unix_sock(), pre=pp2(local=True), xff="5.5.5.5"); ok(w.echo_ok(), "unix: LOCAL = the unix peer (trusted: XFF read)"); w.close()
 w = Wisp(tcp_sock()); ok(w.echo_ok(), "unix PROXY only: the TCP listener needs no header"); w.close()
 a.close(); time.sleep(0.5)
-ok(re.search(r"ev=conn_close .* ip=5\.5\.5\.5 via=unix ", s.log()) is not None, "--log-conns: LOCAL on unix: ip=5.5.5.5 via=unix")
+if v2mode.V2: v2mode.skip("--log-conns: LOCAL on unix: ip=5.5.5.5 via=unix (dropped in v2)")
+else: ok(re.search(r"ev=conn_close .* ip=5\.5\.5\.5 via=unix ", s.log()) is not None, "--log-conns: LOCAL on unix: ip=5.5.5.5 via=unix")
 s.stop()
 
 # ---- SIGTERM with a header still missing: the drain closes it (STOP_CLOSE), exit 0

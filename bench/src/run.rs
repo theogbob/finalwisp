@@ -62,6 +62,7 @@ fn new_hist() -> Histogram<u64> {
 
 struct ConnResult {
     up: u64,
+    up_queued: u64,
     down: u64,
     ops: u64,
     errors: u64,
@@ -220,11 +221,16 @@ struct Conn {
     ready: VecDeque<usize>,
     wbuf: Vec<u8>,
     woff: usize,
+    /// Cumulative raw bytes passed out of `wbuf` to `sock.try_write`.
+    wbuf_written_abs: u64,
+    /// Pending DATA frames in `wbuf`: (end_abs_byte, payload_bytes).
+    up_pending: VecDeque<(u64, u64)>,
     mg: MaskGen,
     frag: Vec<u8>,
     in_frag: bool,
     sh: Arc<Shared>,
     up: u64,
+    up_queued: u64,
     down: u64,
     ops: u64,
     errors: u64,
@@ -339,6 +345,33 @@ impl Conn {
         self.push_wisp(T_DATA, id, &e, 0);
     }
 
+    #[inline]
+    fn track_up_frame(&mut self, payload_len: usize) {
+        let end_abs = self.wbuf_written_abs + (self.wbuf.len() - self.woff) as u64;
+        self.up_pending.push_back((end_abs, payload_len as u64));
+        if self.sh.measuring() {
+            self.up_queued += payload_len as u64;
+        }
+    }
+
+    #[inline]
+    fn on_socket_written(&mut self, n: usize) {
+        self.woff += n;
+        self.wbuf_written_abs += n as u64;
+        let measuring = self.sh.measuring();
+        while let Some(&(end_abs, sz)) = self.up_pending.front() {
+            if end_abs <= self.wbuf_written_abs {
+                self.up_pending.pop_front();
+                if measuring {
+                    self.up += sz;
+                    self.cnt.frames_up += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     fn send_data(&mut self, s: usize, size: usize) {
         let id = self.slots[s].id;
         assert!(self.slots[s].credit > 0, "bug: DATA without credit");
@@ -356,10 +389,7 @@ impl Conn {
         } else {
             self.push_wisp(T_DATA, id, &[], size);
         }
-        if self.sh.measuring() {
-            self.up += size as u64;
-            self.cnt.frames_up += 1;
-        }
+        self.track_up_frame(size);
     }
 
     fn send_request(&mut self, s: usize, keep_t0: bool) {
@@ -390,10 +420,7 @@ impl Conn {
         hdr[4..].copy_from_slice(&(self.size as u32).to_le_bytes());
         let key = self.mg.next();
         ws::push_frame(&mut self.wbuf, OP_BIN, &[&Self::wisp_hdr(T_DATA, id), &hdr], self.size - 8, key);
-        if self.sh.measuring() {
-            self.up += self.size as u64;
-            self.cnt.frames_up += 1;
-        }
+        self.track_up_frame(self.size);
         let sl = &mut self.slots[s];
         sl.awaiting = true;
         sl.need = resp;
@@ -972,9 +999,11 @@ async fn io_round<const OL: bool>(
     if pending && ready.is_writable() {
         match sock.try_write(&c.wbuf[c.woff..]) {
             Ok(n) => {
-                c.woff += n;
-                if OL && n > 0 {
-                    c.idle_since = Instant::now();
+                if n > 0 {
+                    c.on_socket_written(n);
+                    if OL {
+                        c.idle_since = Instant::now();
+                    }
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -1007,6 +1036,7 @@ struct Plan {
     drain: Duration,
     src_port: Option<u16>,
     conns: usize,
+    closers: usize,
 }
 
 /// 60.15 T06: how long the END handshake may take after the measured window (in-flight data drains first)
@@ -1037,11 +1067,14 @@ async fn conn_task(
         ready: VecDeque::with_capacity(streams),
         wbuf: Vec::with_capacity(WBUF_HIGH * 2),
         woff: 0,
+        wbuf_written_abs: 0,
+        up_pending: VecDeque::with_capacity(64),
         mg: MaskGen::new(0x9E37_79B9u32.wrapping_mul(idx as u32 + 1)),
         frag: Vec::new(),
         in_frag: false,
         sh: sh.clone(),
         up: 0,
+        up_queued: 0,
         down: 0,
         ops: 0,
         errors: 0,
@@ -1288,7 +1321,7 @@ impl Conn {
                 }
             }
         }
-        ConnResult { up: self.up, down: self.down, ops: self.ops, errors: self.errors, stall_pings: self.stall_pings, lost: self.lost, udp_continues: self.udp_continues, hist: self.hist, pages: self.pages, page_hist: self.page_hist, bulk_down: self.bulk_down, v, errk: self.errk, lat: self.lt.map(|l| l.lat), ol: self.ol, cnt: self.cnt }
+        ConnResult { up: self.up, up_queued: self.up_queued, down: self.down, ops: self.ops, errors: self.errors, stall_pings: self.stall_pings, lost: self.lost, udp_continues: self.udp_continues, hist: self.hist, pages: self.pages, page_hist: self.page_hist, bulk_down: self.bulk_down, v, errk: self.errk, lat: self.lt.map(|l| l.lat), ol: self.ol, cnt: self.cnt }
     }
 }
 
@@ -1298,6 +1331,9 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
     let port: u16 = port.parse().map_err(|_| "bad --target port")?;
     if a.conns == 0 || a.streams == 0 {
         return Err("--conns and --streams must be >= 1".into());
+    }
+    if a.closers == 0 {
+        return Err("--closers must be >= 1".into());
     }
     if a.duration.is_nan() || a.duration <= 0.0 {
         return Err("--duration must be > 0 (rates divide by it)".into());
@@ -1336,11 +1372,31 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
     if lat_on && !matches!(a.test, Test::Echo | Test::Rr | Test::Churn) {
         return Err("--lat supports --test echo, rr and churn (80.04; connchurn and browse have their own latency)".into());
     }
-    if a.test == Test::ConnChurn && (a.edges || a.cpu_cgroup.is_some() || !a.cpu_pids.is_empty()) {
-        return Err("--edges / --cpu-cgroup / --cpu-pids: not for connchurn (80.04)".into());
+    if a.test == Test::ConnChurn && (a.edges || a.cpu_cgroup.is_some() || !a.cpu_pids.is_empty() || a.target_stats.is_some() || a.perf_ctl.is_some()) {
+        return Err("--edges / --cpu-cgroup / --cpu-pids / --target-stats / --perf-ctl: not for connchurn (80.04)".into());
     }
-    if a.cpu_cgroup.is_some() || !a.cpu_pids.is_empty() {
-        edges::check(&edges::Cfg { cgroup: a.cpu_cgroup.clone(), pids: a.cpu_pids.clone() })?;
+    let target_stats_sa = match &a.target_stats {
+        Some(ts) => Some(edges::resolve_target_stats(ts)?),
+        None => None,
+    };
+    if a.cpu_cgroup.is_some() || !a.cpu_pids.is_empty() || target_stats_sa.is_some() {
+        edges::check(&edges::Cfg { cgroup: a.cpu_cgroup.clone(), pids: a.cpu_pids.clone(), target_stats: target_stats_sa })?;
+    }
+    let mut perf_ctl = match &a.perf_ctl {
+        Some(spec) => Some(edges::PerfCtl::open(spec)?),
+        None => None,
+    };
+    if a.test == Test::ConnChurn {
+        let loops = a.conns.saturating_mul(a.streams);
+        let need_fds = loops.saturating_mul(a.closers.saturating_add(1)).saturating_add(64) as u64;
+        if let Some(lim) = crate::raise_nofile() {
+            if need_fds > lim {
+                return Err(format!(
+                    "connchurn needs ~{need_fds} fds ({loops} loops x ({} closers + 1) + 64) but RLIMIT_NOFILE is {lim}; lower --closers or raise ulimit -n",
+                    a.closers
+                ));
+            }
+        }
     }
     if let Some(b) = a.src_port {
         if a.test == Test::ConnChurn {
@@ -1380,24 +1436,32 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
         drain: Duration::from_secs_f64(a.drain),
         src_port: a.src_port,
         conns: a.conns,
+        closers: a.closers,
     });
     if a.test == Test::ConnChurn {
         let start = Instant::now();
         let measure_start = start + Duration::from_secs_f64(a.warmup);
         let end = measure_start + Duration::from_secs_f64(a.duration);
-        let (ops, errors, hist, ok, errk) = connchurn::run(plan, a.conns * a.streams, measure_start, end).await;
+        let cc = connchurn::run(plan, a.conns * a.streams, measure_start, end).await;
+        let (ops, errors, close_errors, close_timeouts, hist, ok, errk) =
+            (cc.ops, cc.errors, cc.close_errors, cc.close_timeouts, cc.hist, cc.ok, cc.errk);
         debug_assert_eq!(errk.total(), errors, "30.16: every counted error has a kind");
         let elapsed = a.duration;
         let rps = ops as f64 / elapsed;
         let pct = |q: f64| if hist.is_empty() { 0 } else { hist.value_at_quantile(q) };
         let (p50, p90, p99, p999) = (pct(0.50), pct(0.90), pct(0.99), pct(0.999));
+        let close_note = if close_errors > 0 || close_timeouts > 0 {
+            format!(", close_errors={close_errors} close_timeouts={close_timeouts}")
+        } else {
+            String::new()
+        };
         println!(
-            "connchurn conns={} streams={} size={size} {elapsed:.2}s: {rps:.0} conns/s, p50={p50}us p90={p90}us p99={p99}us p999={p999}us, errors={errors} (loops ok {ok}/{})",
+            "connchurn conns={} streams={} size={size} {elapsed:.2}s: {rps:.0} conns/s, p50={p50}us p90={p90}us p99={p99}us p999={p999}us, errors={errors}{close_note} (loops ok {ok}/{})",
             a.conns, a.streams, a.conns * a.streams
         );
         if a.json {
             println!(
-                "{{\"test\":\"connchurn\",\"conns\":{},\"streams\":{},\"size\":{size},\"duration\":{elapsed:.3},\"mib_s_up\":0.00,\"mib_s_down\":0.00,\"rps\":{rps:.1},\"p50_us\":{p50},\"p90_us\":{p90},\"p99_us\":{p99},\"p999_us\":{p999},\"errors\":{errors},\"conns_ok\":{ok},\"stall_pings\":0,\"lost\":0,\"pages_s\":0.00,\"page_p50_us\":0,\"page_p99_us\":0,\"bulk_mib_s\":0.00,\"error_kinds\":{}{}}}",
+                "{{\"test\":\"connchurn\",\"conns\":{},\"streams\":{},\"size\":{size},\"duration\":{elapsed:.3},\"mib_s_up\":0.00,\"mib_s_down\":0.00,\"rps\":{rps:.1},\"p50_us\":{p50},\"p90_us\":{p90},\"p99_us\":{p99},\"p999_us\":{p999},\"errors\":{errors},\"close_errors\":{close_errors},\"close_timeouts\":{close_timeouts},\"conns_ok\":{ok},\"stall_pings\":0,\"lost\":0,\"pages_s\":0.00,\"page_p50_us\":0,\"page_p99_us\":0,\"bulk_mib_s\":0.00,\"error_kinds\":{}{}}}",
                 a.conns, a.streams, errk.json(),
                 if a.counts {
                     // 80.04 --counts: per completed loop (CONNECT, one size-byte DATA, echoed back); the DATA packets
@@ -1434,35 +1498,55 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
             ok += 1;
         }
     }
+    // 80.04 --edges: counters at the window's start and end, read by an OS thread of its own (a tokio timer on a
+    // saturated box fired up to 10 ms late; "late0_us" / "late1_us" say how late the thread was).
+    // When --perf-ctl is set, the same edge thread sends `enable` at measure_start (after warmup) and `disable` at end.
+    // When warmup == 0 without --perf-ctl, capture e0 right before releasing workers so zero early bytes/ticks are missed.
+    let ecfg = (a.edges || a.cpu_cgroup.is_some() || !a.cpu_pids.is_empty() || target_stats_sa.is_some() || perf_ctl.is_some())
+        .then(|| edges::Cfg { cgroup: a.cpu_cgroup.clone(), pids: a.cpu_pids.clone(), target_stats: target_stats_sa });
+    let pre_e0 = if a.warmup == 0.0 && perf_ctl.is_none() { ecfg.as_ref().map(edges::sample) } else { None };
     let start = Instant::now();
     let measure_start = start + Duration::from_secs_f64(a.warmup);
     let end = measure_start + Duration::from_secs_f64(a.duration);
     let _ = sh.window.set((measure_start, end));
     let _ = sh.go_at.set(start);
     let _ = go_tx.send(Some(end));
-    // 80.04 --edges: counters at the window's start and end, read by an OS thread of its own (a tokio timer on a
-    // saturated box fired up to 10 ms late; "late0_us" / "late1_us" say how late the thread was)
-    let ecfg = (a.edges || a.cpu_cgroup.is_some() || !a.cpu_pids.is_empty())
-        .then(|| edges::Cfg { cgroup: a.cpu_cgroup.clone(), pids: a.cpu_pids.clone() });
     let eth = ecfg.map(|c| {
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> Result<(edges::Edge, edges::Edge), String> {
             let at = |t: Instant| std::thread::sleep(t.saturating_duration_since(Instant::now()));
-            at(measure_start);
-            let e0 = edges::sample(&c);
+            let e0 = match pre_e0 {
+                Some(e) => e,
+                None => {
+                    at(measure_start);
+                    if let Some(pc) = perf_ctl.as_mut() {
+                        pc.enable()?;
+                    }
+                    edges::sample(&c)
+                }
+            };
             at(end);
-            (e0, edges::sample(&c))
+            let e1 = edges::sample(&c);
+            if let Some(pc) = perf_ctl.as_mut() {
+                pc.disable()?;
+            }
+            Ok((e0, e1))
         })
     });
     tokio::time::sleep_until(end.into()).await;
     // how late the end timer fired (diagnostic: > ~10 ms means a starved client runtime)
     let timer_late_ms = end.elapsed().as_secs_f64() * 1000.0;
-    let (e0, e1) = match eth.map(|h| h.join()) {
-        Some(Ok((x, y))) => (Some(x), Some(y)),
-        _ => (None, None),
+    let (e0, e1, edge_err) = match eth.map(|h| h.join()) {
+        Some(Ok(Ok((x, y)))) => (Some(x), Some(y), None),
+        Some(Ok(Err(e))) => (None, None, Some(e)),
+        Some(Err(_)) => (None, None, Some("edges thread panicked".to_string())),
+        None => (None, None, None),
     };
+    if let Some(e) = edge_err {
+        return Err(e);
+    }
     let elapsed = a.duration;
 
-    let (mut up, mut down, mut ops, mut errors, mut pings) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut up_written, mut up_queued, mut down, mut ops, mut errors, mut pings) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut lost, mut udp_continues) = (0u64, 0u64);
     let (mut pages, mut bulk_down) = (0u64, 0u64);
     let mut cnt = Counts::default();
@@ -1488,7 +1572,8 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
                     }
                 }
                 v.add(&r.v);
-                up += r.up;
+                up_written += r.up;
+                up_queued += r.up_queued;
                 down += r.down;
                 ops += r.ops;
                 errors += r.errors;
@@ -1514,8 +1599,21 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
             }
         }
     }
-    let mib = |b: u64| b as f64 / (1024.0 * 1024.0) / elapsed;
-    let (mib_up, mib_down) = (mib(up), mib(down));
+    let (target_delta, edge_dt) = match (&e0, &e1) {
+        (Some(a0), Some(a1)) => (edges::target_delta(a0, a1), a1.t.duration_since(a0.t).as_secs_f64()),
+        _ => (None, elapsed),
+    };
+    let target_stats_err = target_stats_sa.is_some() && target_delta.is_none();
+    if target_stats_err {
+        eprintln!("wbench error: --target-stats edge sample failed or counter went backwards");
+    }
+    let mib_over = |b: u64, dt: f64| if dt > 0.0 { b as f64 / (1024.0 * 1024.0) / dt } else { 0.0 };
+    let mib = |b: u64| mib_over(b, elapsed);
+    // Keep client-side `up_written` consistent with `counts.bytes_up` / `counts.frames_up`;
+    // expose target-reconciled `mib_s_up_target` / `target_bytes_in` separately (divided by exact edge dt_s).
+    let (mib_up, mib_down) = (mib(up_written), mib(down));
+    let mib_up_target = target_delta.map(|[tin, _]| mib_over(tin, edge_dt));
+    let up_source = if a.test == Test::Upload && target_delta.is_some() { "target" } else { "written" };
     let rps = ops as f64 / elapsed;
     let pct = |q: f64| if hist.is_empty() { 0 } else { hist.value_at_quantile(q) };
     let (p50, p90, p99, p999) = (pct(0.50), pct(0.90), pct(0.99), pct(0.999));
@@ -1529,8 +1627,12 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
             a.conns, a.streams, a.bulk, pages as f64 / elapsed, a.conns
         ),
         Test::Upload | Test::Download | Test::Echo => println!(
-            "{name} conns={} streams={} size={size} {elapsed:.2}s: up {mib_up:.1} MiB/s, down {mib_down:.1} MiB/s, errors={errors} (conns ok {ok}/{}){}",
-            a.conns, a.streams, a.conns, if pings > 0 { format!(" stall_pings={pings}") } else { String::new() }
+            "{name} conns={} streams={} size={size} {elapsed:.2}s: up {mib_up:.1} MiB/s{}, down {mib_down:.1} MiB/s, errors={errors} (conns ok {ok}/{}){}",
+            a.conns,
+            a.streams,
+            mib_up_target.map(|t| format!(" (target_in {t:.1} MiB/s)")).unwrap_or_default(),
+            a.conns,
+            if pings > 0 { format!(" stall_pings={pings}") } else { String::new() }
         ),
         Test::Rr | Test::Churn | Test::UdpRr => println!(
             "{name} conns={} streams={} size={size} {elapsed:.2}s: {rps:.0} {}/s, p50={p50}us p90={p90}us p99={p99}us p999={p999}us, errors={errors} (conns ok {ok}/{}){}",
@@ -1585,6 +1687,18 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
     if let (Some(e0), Some(e1)) = (&e0, &e1) {
         x.push_str(&format!(",\"edges\":{}", edges::json(e0, e1, (measure_start, end))));
     }
+    x.push_str(&format!(",\"up_source\":\"{up_source}\""));
+    if target_stats_err {
+        x.push_str(",\"target_stats_error\":true");
+    }
+    if let Some([tin, tout]) = target_delta {
+        x.push_str(&format!(
+            ",\"target_bytes_in\":{tin},\"target_bytes_out\":{tout},\"mib_s_up_target\":{:.2},\"mib_s_up_written\":{:.2},\"mib_s_up_queued\":{:.2}",
+            mib_over(tin, edge_dt),
+            mib(up_written),
+            mib(up_queued),
+        ));
+    }
     if let Some(b) = a.src_port {
         x.push_str(&format!(",\"src_port\":{b}"));
     }
@@ -1598,7 +1712,7 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
             _ => "null".to_string(),
         };
         x.push_str(&format!(
-            ",\"counts\":{{\"window_s\":{elapsed},\"frames_up\":{},\"frames_down\":{},\"bytes_up\":{up},\"bytes_down\":{down},\"msgs\":{msgs}}}",
+            ",\"counts\":{{\"window_s\":{elapsed},\"frames_up\":{},\"frames_down\":{},\"bytes_up\":{up_written},\"bytes_up_queued\":{up_queued},\"bytes_down\":{down},\"msgs\":{msgs}}}",
             cnt.frames_up, cnt.frames_down
         ));
     }
@@ -1627,7 +1741,106 @@ pub async fn run(a: RunArgs) -> Result<i32, String> {
         3
     } else if a.verify && v.bad() {
         4 // 60.15 T06: wrong, missing or unreconciled bytes
+    } else if target_stats_err {
+        5 // --target-stats edge sample failed
     } else {
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Conn {
+        let now = Instant::now();
+        let sh = Arc::new(Shared { window: OnceLock::new(), printed: AtomicU64::new(0), go_at: OnceLock::new() });
+        let _ = sh.window.set((now - Duration::from_secs(1), now + Duration::from_secs(60)));
+        Conn {
+            test: Test::Upload,
+            size: 1024,
+            slot_bits: 1,
+            host: b"127.0.0.1".to_vec(),
+            port: 1234,
+            initial_credit: 128,
+            handshake_done: true,
+            slots: vec![Slot { id: 1, gen: 1, st: St::Open, credit: 128, queued: false, awaiting: false, need: 0, t0: now, reqs_done: 0, rx_b: 0 }],
+            ready: VecDeque::new(),
+            wbuf: Vec::new(),
+            woff: 0,
+            wbuf_written_abs: 0,
+            up_pending: VecDeque::new(),
+            mg: MaskGen::new(1),
+            frag: Vec::new(),
+            in_frag: false,
+            sh,
+            up: 0,
+            up_queued: 0,
+            down: 0,
+            ops: 0,
+            errors: 0,
+            hist: new_hist(),
+            cnt: Counts::default(),
+            rx_continue: 0,
+            rx_packets: 0,
+            stall_ping: Duration::ZERO,
+            stall_pings: 0,
+            max_continue: 0,
+            lost: 0,
+            udp_continues: 0,
+            next_loss_scan: now,
+            page_streams: 1,
+            resp_sizes: vec![64],
+            resp_idx: 0,
+            reqs_per_stream: 1,
+            bulk_size: 64,
+            page_gap: Duration::ZERO,
+            page_t0: now,
+            page_open: 0,
+            page_next: None,
+            page_hist: new_hist(),
+            pages: 0,
+            bulk_down: 0,
+            ver: Vec::new(),
+            vbuf: Vec::new(),
+            draining: false,
+            vstray: 0,
+            errk: ErrKinds::default(),
+            lt: None,
+            ol: None,
+            idle_since: now,
+        }
+    }
+
+    #[test]
+    fn upload_counts_only_socket_written_frames() {
+        let mut c = test_conn();
+        c.send_data(0, 1024);
+        let f1_len = c.wbuf.len();
+        c.send_data(0, 2048);
+        let total_len = c.wbuf.len();
+        // Queued only: up must remain 0, up_queued tracks queued payload
+        assert_eq!(c.up_queued, 3072);
+        assert_eq!(c.up, 0);
+        assert_eq!(c.cnt.frames_up, 0);
+        // Partial write of first frame: still 0
+        c.on_socket_written(f1_len - 1);
+        assert_eq!(c.up, 0);
+        assert_eq!(c.cnt.frames_up, 0);
+        // Complete first frame, simulate drain
+        c.on_socket_written(1);
+        assert_eq!(c.up, 1024);
+        assert_eq!(c.cnt.frames_up, 1);
+        c.wbuf.drain(..c.woff);
+        c.woff = 0;
+        // Second frame still unsent
+        assert_eq!(c.wbuf.len(), total_len - f1_len);
+        assert_eq!(c.up, 1024);
+        // Complete second frame
+        let rem = c.wbuf.len();
+        c.on_socket_written(rem);
+        assert_eq!(c.up, 3072);
+        assert_eq!(c.cnt.frames_up, 2);
+        assert!(c.up_pending.is_empty());
+    }
 }

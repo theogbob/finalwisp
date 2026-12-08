@@ -6,8 +6,10 @@ Cases: --max-conns-per-ip across --threads 4, with and without --balance: exactl
 127.0.0.1): keyed by the rightmost untrusted X-Forwarded-For entry, over the limit 429; no header: not limited; a
 spoofed header from an untrusted peer (127.0.0.2) is ignored (its own address is the key); wsproxy counts as a
 connection; --stream-rate-per-ip: burst, then 0x49, refill. Metrics refuse_ip_conns / refuse_ip_rate /
-realip_missing."""
+realip_missing.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py)."""
 import base64, os, socket, struct, subprocess, sys, tempfile, threading, time
+import v2mode  # --v2: finalwisp v2 (no --balance)
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 P, E = BASE, BASE + 1
@@ -31,7 +33,7 @@ threading.Thread(target=acc, daemon=True).start()
 D = tempfile.mkdtemp(prefix="fw-realip-")
 def start(*args):
     log = open(os.path.join(D, f"srv{time.monotonic_ns()}.log"), "w+")
-    p = subprocess.Popen([BIN, str(P), "--allow-loopback", "--log-level", "debug", "--threads", "4", "--metrics-interval", "1", *args],
+    p = subprocess.Popen(v2mode.args([BIN, str(P), "--allow-loopback", "--log-level", "debug", "--threads", "4", "--metrics-interval", "1", *args]),
                          stdout=log, stderr=subprocess.STDOUT)
     p.logf = log
     for _ in range(100):
@@ -49,6 +51,7 @@ def stop(p):
     try: p.wait(10)
     except subprocess.TimeoutExpired: p.kill(); p.wait()
 def metric(p, key):
+    key = v2mode.key(key)
     time.sleep(1.2)
     vals = [l for l in srvlog(p).splitlines() if "ev=metrics" in l]
     for kv in (vals[-1].split() if vals else []):
@@ -112,6 +115,8 @@ def attempt(src, xff=None, path="/"):
 
 # 1. direct peers: exactly N per source address across 4 threads, with and without --balance
 for extra in ([], ["--balance"]):
+    if extra and v2mode.V2:
+        v2mode.skip("--max-conns-per-ip with --balance (v2 has one accept coordinator and no --balance)"); continue
     tag = "balance" if extra else "reuseport"
     p = start("--max-conns-per-ip", "3", *extra)
     ok("per-ip: conns 3" in srvlog(p), f"{tag}: capability line")

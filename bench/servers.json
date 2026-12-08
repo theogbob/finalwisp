@@ -16,6 +16,28 @@
    ],
    "note": "epoxy-server multithread, loopback + non-global targets allowed (matrix.main.json); upstream 9cde724 (2026-10-22, latest multiplexed) built as its README says (cargo b -r: its Cargo.lock, tokio-websockets 0.12.0, which panics under load and takes the server down); ref/epoxy-tls-9cde724 (a git worktree of ref/epoxy-tls)"
   },
+  "epoxy-rewrite-perf": {
+   "cmd": "{root}/ref/epoxy-tls-rewrite-perf-63872c7/epoxy-server {dir}/epoxy-rewrite-perf-{port}.toml",
+   "files": {
+    "epoxy-rewrite-perf-{port}.toml": "[server]\nbind = [\"tcp\", \"127.0.0.1:{port}\"]\nruntime = \"multithread\"\n\n[stream]\nallow_loopback = true\nallow_non_global = true\n"
+   },
+   "extra": [
+    "--stall-ping-ms",
+    "1"
+   ],
+   "note": "epoxy-server branch rewrite-perf (github.com/MercuryWorkshop/epoxy-tls @63872c7, 16 commits after 47f0002: one task per connection, better socket buffering, shared forwarding, wisp-mux 6.0.0, tokio-websockets 0.13.2, tikv-jemallocator), built with `cargo build --release --locked -p epoxy-server` (rustc 1.102.0-nightly, md5 5fa4c2b2); same TOML config as 'epoxy' (multithread, loopback + non-global targets allowed)"
+  },
+  "epoxy-rewrite-perf-47f0002": {
+   "cmd": "{root}/ref/epoxy-tls-rewrite-perf-47f0002/epoxy-server {dir}/epoxy-rewrite-perf-47f0002-{port}.toml",
+   "files": {
+    "epoxy-rewrite-perf-47f0002-{port}.toml": "[server]\nbind = [\"tcp\", \"127.0.0.1:{port}\"]\nruntime = \"multithread\"\n\n[stream]\nallow_loopback = true\nallow_non_global = true\n"
+   },
+   "extra": [
+    "--stall-ping-ms",
+    "1"
+   ],
+   "note": "epoxy-server branch rewrite-perf @47f0002 (earlier build before 63872c7; wisp-mux 6.0.0, tokio-websockets 0.13.2, tikv-jemallocator), built with `cargo build --release --locked -p epoxy-server` (rustc 1.102.0-nightly, md5 61f854eb); same TOML config as 'epoxy'"
+  },
   "epoxy-9cde724-lock0123": {
    "cmd": "{root}/ref/epoxy-tls-9cde724-lock0123/target/release/epoxy-server {dir}/epoxy-{port}.toml",
    "files": {
@@ -271,6 +293,28 @@
     "1"
    ],
    "note": "UNOFFICIAL: the holyWisp build before 2026-11-15 (cb2510a, ref/holywisp); same flags as 'holywisp'"
+  },
+  "wisp-rust": {
+   "cmd": "{root}/ref/wisp-rust-279ab84/wispd --config {dir}/wisp-rust-{port}.toml --log-level error",
+   "files": {
+    "wisp-rust-{port}.toml": "[wisp.server]\nendpoint = \"/\"\nbuffer_size = 256\ncontinue_threshold = 230\nwisp_version = \"auto\"\n\n[wisp.origin]\nblock_blank_origins = false\n\n[wisp.auth]\nrequired = false\n\n[wisp.protocol_inspection]\nenabled = false\n\n[wisp.destination]\nport_whitelist = [6002, 6902, 6903, 6904, 21501, 21701, 21702, 21703]\nallow_direct_ip = true\nallow_loopback_ips = true\nallow_private_ips = true\n\n[wisp.dns]\nmax_dns_resolutions_per_ip_per_minute = -1\nmax_dns_resolutions_per_minute = -1\nmax_unique_hostnames_per_ip_per_minute = -1\n\n[wisp.limits]\nmax_tcp_bytes_per_connection_per_second = -1\nmax_tcp_bytes_per_ip_per_second = -1\nmax_datagrams_per_connection_per_second = -1\nmax_datagram_bytes_per_connection_per_second = -1\nmax_datagrams_per_ip_per_second = -1\nmax_datagram_bytes_per_ip_per_second = -1\nmax_tcp_stream_opens_per_connection_per_minute = -1\nmax_tcp_stream_opens_per_ip_per_minute = -1\nmax_connection_starts_per_ip_per_minute = -1\nmax_connection_starts_per_minute = -1\nmax_control_messages_per_connection_per_minute = -1\nmax_control_messages_per_ip_per_minute = -1\nmax_connections = 0\nmax_connections_per_ip = 0\nmax_pending_packets_per_stream = 512\nmax_pending_bytes_per_stream = 16777216\nmax_egress_queue_bytes = 33554432\n\n[wisp.timeouts]\nidle_timeout_ms = 120000\nstream_idle_timeout_ms = 60000\n\n[wisp_websocket]\nenabled = true\ningress_mode = \"direct_plain\"\nhost = \"127.0.0.1\"\nport = {port}\n\n[ip_tunnel]\nenabled = false\n"
+   },
+   "extra": [
+    "--stall-ping-ms",
+    "1"
+   ],
+   "note": "UNOFFICIAL: wisp-rust (browserports.dev/BrowserPorts/wisp-rust, Rust, AGPL-3.0) upstream 279ab84 (2026-12-03, adds Linux thread-per-core epoll + splice + AVX2 WS fast path), WS-only build (`cargo build --release -p wispd --no-default-features --features ws`, rustc 1.92.0, md5 3f5dfbfd); same bench config as 'wisp-rust-d021bdd' (satisfies ws_epoll can_fast_path)"
+  },
+  "wisp-rust-d021bdd": {
+   "cmd": "{root}/ref/wisp-rust-d021bdd/wispd --config {dir}/wisp-rust-d021bdd-{port}.toml --log-level error",
+   "files": {
+    "wisp-rust-d021bdd-{port}.toml": "[wisp.server]\nendpoint = \"/\"\nbuffer_size = 256\ncontinue_threshold = 230\nwisp_version = \"auto\"\n\n[wisp.origin]\nblock_blank_origins = false\n\n[wisp.auth]\nrequired = false\n\n[wisp.protocol_inspection]\nenabled = false\n\n[wisp.destination]\nport_whitelist = [6002, 6902, 6903, 6904, 21501, 21701, 21702, 21703]\nallow_direct_ip = true\nallow_loopback_ips = true\nallow_private_ips = true\n\n[wisp.dns]\nmax_dns_resolutions_per_ip_per_minute = -1\nmax_dns_resolutions_per_minute = -1\nmax_unique_hostnames_per_ip_per_minute = -1\n\n[wisp.limits]\nmax_tcp_bytes_per_connection_per_second = -1\nmax_tcp_bytes_per_ip_per_second = -1\nmax_datagrams_per_connection_per_second = -1\nmax_datagram_bytes_per_connection_per_second = -1\nmax_datagrams_per_ip_per_second = -1\nmax_datagram_bytes_per_ip_per_second = -1\nmax_tcp_stream_opens_per_connection_per_minute = -1\nmax_tcp_stream_opens_per_ip_per_minute = -1\nmax_connection_starts_per_ip_per_minute = -1\nmax_connection_starts_per_minute = -1\nmax_control_messages_per_connection_per_minute = -1\nmax_control_messages_per_ip_per_minute = -1\nmax_connections = 0\nmax_connections_per_ip = 0\nmax_pending_packets_per_stream = 512\nmax_pending_bytes_per_stream = 16777216\nmax_egress_queue_bytes = 33554432\n\n[wisp.timeouts]\nidle_timeout_ms = 120000\nstream_idle_timeout_ms = 60000\n\n[wisp_websocket]\nenabled = true\ningress_mode = \"direct_plain\"\nhost = \"127.0.0.1\"\nport = {port}\n\n[ip_tunnel]\nenabled = false\n"
+   },
+   "extra": [
+    "--stall-ping-ms",
+    "1"
+   ],
+   "note": "UNOFFICIAL: earlier wisp-rust build d021bdd (2026-11-26, before the 279ab84 Linux epoll fast path), WS-only build (`cargo build --release -p wispd --no-default-features --features ws`, rustc 1.92.0, md5 85aa7251); based on upstream configs/wispd.test.toml (limiters off, wisp_version auto) with default idle/stream timeouts (120 s / 60 s instead of 2 s), DNS rate limits off, and port_whitelist covering the suite's default target ports (6002, 6902-6904, 21501, 21701-21703)"
   }
  }
 }

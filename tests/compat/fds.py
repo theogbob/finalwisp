@@ -9,8 +9,10 @@ Cases:
   fix without --log-conns; the open connections go on.
 - A4 at the limit a new stream gets CLOSE 0x49, refuse_fd moves, the open streams go on; A6 connect_fail.
 - the reserve: the process never reaches its open-file limit (accept_err_fd stays 0).
-A timeout is a failure everywhere: the point of A3 is that nobody waits."""
+A timeout is a failure everywhere: the point of A3 is that nobody waits.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py)."""
 import base64, os, resource, socket, struct, subprocess, sys, tempfile, threading, time
+import v2mode  # --v2: finalwisp v2 (no --conn-share, recycle pool, v2 metrics names, no fd warning lines)
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 TGT, DEAD = BASE + 3, BASE + 2  # DEAD: nothing listens (refused connects)
@@ -41,8 +43,8 @@ D = tempfile.mkdtemp(prefix="fw-fds-")
 def start(port, soft, hard, *args, threads=2):
     log = open(os.path.join(D, f"srv{port}.log"), "w+")
     # (60.60: the `fds:` detail line is a debug line; the start block's `open files` row is at the default level)
-    p = subprocess.Popen([BIN, str(port), "--allow-loopback", "--metrics-interval", "1", "--threads", str(threads), "--log-level", "debug",
-                          *args], stdout=log,
+    p = subprocess.Popen(v2mode.args([BIN, str(port), "--allow-loopback", "--metrics-interval", "1", "--threads", str(threads), "--log-level", "debug",
+                          *args]), stdout=log,
                          stderr=subprocess.STDOUT, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard)))
     p.logf = log
     for _ in range(100):
@@ -74,6 +76,7 @@ def pipes(p):
     return n
 def metric(p, key, fresh=True):
     """the value in the newest metrics line; fresh: wait for a line written after the call"""
+    key = v2mode.key(key)
     n0 = srvlog(p).count("ev=metrics")
     end = time.time() + 3
     while fresh and srvlog(p).count("ev=metrics") <= n0 + 0 and time.time() < end:
@@ -164,14 +167,17 @@ ok("nofile soft 200 -> 300, hard 300" in srvlog(p), "A1: soft limit 200 raised t
 lim = resource.prlimit(p.pid, resource.RLIMIT_NOFILE)
 ok(lim == (300, 300), f"A1: the process runs with {lim}")
 row = [l.split(None, 2)[2] for l in srvlog(p).splitlines() if l.strip().startswith("open files")]
-ok(row == ["up to 300 (raised from 200)"], f"A1: the start block's row: open files {row}")
+if v2mode.V2:
+    v2mode.skip("A1: the start block's `open files` row (v1 wording; the capabilities line carries the numbers)")
+else:
+    ok(row == ["up to 300 (raised from 200)"], f"A1: the start block's row: open files {row}")
 stop(p)
 p = start(BASE, 200, 300, "--no-nofile-raise")
 lim = resource.prlimit(p.pid, resource.RLIMIT_NOFILE)
 ok(lim == (200, 300) and "nofile soft 200, hard 300" in srvlog(p), f"A1: --no-nofile-raise keeps {lim}")
 row = [l.split(None, 2)[2] for l in srvlog(p).splitlines() if l.strip().startswith("open files")]
 warned = [l for l in srvlog(p).splitlines() if "warning: open-file limit 200:" in l]
-ok(row == ["up to 200"] and len(warned) == 1 and "Fix: LimitNOFILE=65536" in warned[0],
+ok((v2mode.V2 or row == ["up to 200"]) and len(warned) == 1 and "Fix: LimitNOFILE=65536" in warned[0],
    f"A1: --no-nofile-raise, hard limit 300: open files {row}, the fix is a higher limit (the option's raise would stop at 300)")
 stop(p)
 own_hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
@@ -207,7 +213,8 @@ p = start(BASE, 256, 256)
 F, fixed, reserve = startup(p, "usable"), startup(p, "fixed"), startup(p, "reserve")
 ok(F is not None and F + fixed + reserve == 256, f"startup line: fixed {fixed} + reserve {reserve} + usable {F} = 256")
 base = nfd(p)
-ok(metric(p, "fds") == 0 and metric(p, "fd_limit", False) == F, f"at rest: fds=0, fd_limit={F}, {base} real fds")
+ok(metric(p, "fds") == 0 and (v2mode.V2 or metric(p, "fd_limit", False) == F), f"at rest: fds=0, fd_limit={F}, {base} real fds")
+if v2mode.V2: v2mode.skip("at rest: metrics fd_limit (v2 prints the usable count in the capabilities line only)")
 def same(what):
     time.sleep(0.2)
     m, real = metric(p, "fds"), nfd(p) - base
@@ -239,7 +246,11 @@ same("after 3 streams closed by the client")
 for w in ws: w.close()
 time.sleep(0.5)
 same("after every connection closed")
-ok(nfd(p) == base, f"real fds back to {base}")
+if v2mode.V2:  # v2 keeps disconnected target sockets and empty splice pipes for reuse (bounded); the gate counts them
+    pooled, np_ = metric(p, "pooled", False), pipes(p)
+    ok(nfd(p) - base == pooled + np_, f"real fds back to {base} + {pooled} pooled target sockets + {np_} cached pipe fds ({nfd(p)})")
+else:
+    ok(nfd(p) == base, f"real fds back to {base}")
 
 stop(p)
 
@@ -257,9 +268,12 @@ ok(res["hang"] == 0, f"A3: no client hangs ({len(ws)} upgraded, {res['reset']} r
 ok(len(ws) == F and res["reset"] == 30, f"A3: exactly the usable {F} fds are given out; the other 30 clients are reset")
 ok(nfd(p) - base == F, f"real fds = base + {F}; {256 - nfd(p)} below the open-file limit")
 m = {k: metric(p, k, k == "fds") for k in ("fds", "refuse_fd_conns", "accept_err_fd", "fd_granted")}
-ok(m["fds"] == F and m["refuse_fd_conns"] == 30 and m["accept_err_fd"] == 0, f"A3: metrics {m}")
+ok(m["fds"] == F and m["refuse_fd_conns"] == 30 and (v2mode.V2 or m["accept_err_fd"] == 0), f"A3: metrics {m}")
 warn = [l for l in srvlog(p).splitlines() if "out of file descriptors" in l]
-ok(1 <= len(warn) <= 2 and "Fix:" in warn[0] and "nofile" in warn[0], f"A3: {len(warn)} warning line(s) with the fix, without --log-conns")
+if v2mode.V2:
+    v2mode.skip("A3: metrics accept_err_fd and the out-of-fds warning line (v2 counts refuse_fd only)")
+else:
+    ok(1 <= len(warn) <= 2 and "Fix:" in warn[0] and "nofile" in warn[0], f"A3: {len(warn)} warning line(s) with the fix, without --log-conns")
 # --- A4 a new stream at the limit
 w = ws[0]
 w.connect(1)
@@ -276,10 +290,18 @@ r3, r4 = cl.get(3), cl.get(4)
 ok(r3 is None and r4 == 0x49 and e3 and w.echo(2) and w.echo(3), f"A4: the 2nd fd goes to stream 3, stream 4 is refused ({r4}); streams 2 and 3 go on")
 ok(metric(p, "refuse_fd") == 2, f"A4: refuse_fd={metric(p, 'refuse_fd', False)} (2)")
 warn = [l for l in srvlog(p).splitlines() if "new streams are refused" in l]
-ok(len(warn) == 1 and "Fix:" in warn[0], f"A4: {len(warn)} warning line for the refused streams, without --log-streams")
+if v2mode.V2:
+    v2mode.skip("A4: the refused-streams warning line (v2 counts refuse_fd_streams only)")
+else:
+    ok(len(warn) == 1 and "Fix:" in warn[0], f"A4: {len(warn)} warning line for the refused streams, without --log-streams")
 for w in ws: w.close()
 time.sleep(0.5)
-ok(nfd(p) == base and metric(p, "fds") == 0, f"all closed: real fds {nfd(p)} = {base}, fds=0")
+if v2mode.V2:
+    pooled, np_ = metric(p, "pooled"), pipes(p)
+    ok(nfd(p) - base == pooled + np_ and metric(p, "fds", False) == pooled + np_,
+       f"all closed: real fds {nfd(p)} = {base} + {pooled} pooled + {np_} cached pipe fds, fds={metric(p, 'fds', False)}")
+else:
+    ok(nfd(p) == base and metric(p, "fds") == 0, f"all closed: real fds {nfd(p)} = {base}, fds=0")
 ok(p.poll() is None, "the server is alive")
 stop(p)
 
@@ -312,65 +334,87 @@ def udp_streams(w, first, n):
     for sid in range(first, first + n):
         w.send(1, sid, b"\x02" + struct.pack("<H", UDP) + b"127.0.0.1")  # a UDP stream: one fd, no peer needed
 NOFILE = 1200
-p = start(BASE + 1, NOFILE, NOFILE, "--conn-share", "--fd-admission", "--trusted-proxy", "127.0.0.1", threads=1)
-F = startup(p, "usable")
-line = [l for l in srvlog(p).splitlines() if " fds: " in l][0]
-ok("--conn-share: from" in line and "--fd-admission: from" in line, "C: the startup line prints both marks")
-half, floor, m34, m78 = F // 2, max(F // 64, 256), -(-F * 12 // 16), -(-F * 14 // 16)  # (the marks round up)
-idle_fds = nfd(p)
-ok(F > 2 * floor + 100, f"C: usable {F}: a key above {half}, others from {floor}, share mark {m34}, host mark {m78}")
-BIG, SMALL = "203.0.113.1", "198.51.100.7"
-big = xff_client(BASE + 1, BIG)
-udp_streams(big, 1, half + 40)
-ok(metric(p, "fds") == half + 41, f"C: the big address holds {half + 41} fds (fds={metric(p, 'fds', False)})")
-# (i) a probe from a second address while the share mark is not even set, then with it set
-small = xff_client(BASE + 1, SMALL)
-udp_streams(small, 1, 3)
-b2 = xff_client(BASE + 1, BIG)
-ok(isinstance(b2, Wisp), "C: below the share mark the big address connects")
-need = m34 - (half + 41 + 4 + 1) + 8
-udp_streams(big, 5000, need)  # the big address alone takes the count over the share mark
-time.sleep(2.5)  # (an idle sweep publishes exact per-address numbers)
-ok(metric(p, "fds") >= m34, f"C: {metric(p, 'fds', False)} fds in use: the share mark ({m34}) is set")
-b3 = xff_client(BASE + 1, BIG)
-ok(isinstance(b3, Wisp), "C (i): one probe connection with 3 streams from a second address does not arm the rule")
-for w in (b2, b3):
+if v2mode.V2:  # v2 dropped --conn-share: --fd-admission alone (the host mark: 14/16 of usable, the same rounding)
+    v2mode.skip("C: --conn-share (dropped in v2); --fd-admission is checked alone")
+    p = start(BASE + 1, NOFILE, NOFILE, "--fd-admission", "--trusted-proxy", "127.0.0.1", "--max-conns-per-ip", "100000", threads=1)
+    F = startup(p, "usable")
+    BIG, SMALL = "203.0.113.1", "198.51.100.7"
+    half, m78, idle_fds = F // 2, -(-F * 14 // 16), nfd(p)
+    ok("--fd-admission: on" in srvlog(p), "C: the capability line shows --fd-admission")
+    big = xff_client(BASE + 1, BIG)
+    udp_streams(big, 1, m78 + 4); time.sleep(0.5)
+    ok(metric(p, "fds") >= m78, f"C: {metric(p, 'fds', False)} fds: the host mark ({m78}) is set")
+    res = [attempt(BASE + 1) for _ in range(5)]
+    ok(res == ["reset"] * 5, f"C: --fd-admission resets new connections at the host mark ({res})")
+    ok(metric(p, "refuse_mark_conns") == 5, f"C: refuse_admit={metric(p, 'refuse_mark_conns', False)} (5)")
+    ok(big.closed(m78 + 4, 0.3) is None, "C: open connections go on")
+    big.close()
+    time.sleep(0.6)
+    ok(metric(p, "fds") == 0 and nfd(p) == idle_fds, f"C: all closed: fds={metric(p, 'fds', False)}, real fds {nfd(p)} = {idle_fds} at the start")
+    w = attempt(BASE + 1)
+    ok(isinstance(w, Wisp), "C: below the mark again connections are taken")
     if isinstance(w, Wisp): w.close()
-# (ii) the second address grows to the floor: the big address gets no new connection, everyone else does
-for sid in range(5000, 5000 + need): big.send(4, sid, b"\x02")
-time.sleep(0.5)
-udp_streams(small, 10, floor)
-time.sleep(2.5)
-used = metric(p, "fds")
-ok(used >= m34 and used < m78, f"C: {used} fds: between the share mark and the host mark")
-r = xff_client(BASE + 1, BIG)
-ok(isinstance(r, str) and " 429 " in r, f"C (ii): the big address is refused with 429 ({r if isinstance(r, str) else 'connected'})")
-s2 = xff_client(BASE + 1, SMALL)
-n1 = xff_client(BASE + 1, "192.0.2.99")
-ok(isinstance(s2, Wisp) and isinstance(n1, Wisp), "C (ii): the small address and a new address still connect")
-udp_streams(big, 9000, 2); time.sleep(0.3)
-ok(metric(p, "fds") == used + 2 + 2, "C: the big address's open connection still opens streams")
-ok(metric(p, "refuse_share_conns", False) == 1, f"C: refuse_share_conns={metric(p, 'refuse_share_conns', False)} (1)")
-warn = [l for l in srvlog(p).splitlines() if "--conn-share: one address holds" in l]
-ok(len(warn) == 1 and "Fix:" in warn[0] and BIG not in warn[0], f"C: {len(warn)} warning line with the fix and without the address")
-arm = [l for l in srvlog(p).splitlines() if "--conn-share is armed" in l]
-ok(len(arm) >= 1, f"C: the mark crossing is logged ({len(arm)} line)")
-# the host mark: more fds from the small addresses up to 7/8: every new connection is reset at accept
-udp_streams(n1, 1, m78 - metric(p, "fds") + 4); time.sleep(0.5)
-ok(metric(p, "fds") >= m78, f"C: {metric(p, 'fds', False)} fds: the host mark ({m78}) is set")
-res = [attempt(BASE + 1) for _ in range(5)]
-ok(res == ["reset"] * 5, f"C: --fd-admission resets new connections at the host mark ({res})")
-ok(metric(p, "refuse_mark_conns") == 5, f"C: refuse_mark_conns={metric(p, 'refuse_mark_conns', False)} (5)")
-ok(small.echo(1, b"x") is not None and big.closed(9001, 0.3) is None, "C: open connections go on")
-warn = [l for l in srvlog(p).splitlines() if "--fd-admission: new connections are reset" in l]
-ok(len(warn) == 1 and "Fix:" in warn[0], f"C: {len(warn)} warning line for the host mark")
-for w in (big, small, s2, n1): w.close()
-time.sleep(0.6)
-ok(metric(p, "fds") == 0 and nfd(p) == idle_fds, f"C: all closed: fds={metric(p, 'fds', False)}, real fds {nfd(p)} = {idle_fds} at the start")
-w = attempt(BASE + 1)
-ok(isinstance(w, Wisp), "C: below the marks again connections are taken")
-if isinstance(w, Wisp): w.close()
-stop(p)
+    stop(p)
+else:
+    p = start(BASE + 1, NOFILE, NOFILE, "--conn-share", "--fd-admission", "--trusted-proxy", "127.0.0.1", threads=1)
+    F = startup(p, "usable")
+    line = [l for l in srvlog(p).splitlines() if " fds: " in l][0]
+    ok("--conn-share: from" in line and "--fd-admission: from" in line, "C: the startup line prints both marks")
+    half, floor, m34, m78 = F // 2, max(F // 64, 256), -(-F * 12 // 16), -(-F * 14 // 16)  # (the marks round up)
+    idle_fds = nfd(p)
+    ok(F > 2 * floor + 100, f"C: usable {F}: a key above {half}, others from {floor}, share mark {m34}, host mark {m78}")
+    BIG, SMALL = "203.0.113.1", "198.51.100.7"
+    big = xff_client(BASE + 1, BIG)
+    udp_streams(big, 1, half + 40)
+    ok(metric(p, "fds") == half + 41, f"C: the big address holds {half + 41} fds (fds={metric(p, 'fds', False)})")
+    # (i) a probe from a second address while the share mark is not even set, then with it set
+    small = xff_client(BASE + 1, SMALL)
+    udp_streams(small, 1, 3)
+    b2 = xff_client(BASE + 1, BIG)
+    ok(isinstance(b2, Wisp), "C: below the share mark the big address connects")
+    need = m34 - (half + 41 + 4 + 1) + 8
+    udp_streams(big, 5000, need)  # the big address alone takes the count over the share mark
+    time.sleep(2.5)  # (an idle sweep publishes exact per-address numbers)
+    ok(metric(p, "fds") >= m34, f"C: {metric(p, 'fds', False)} fds in use: the share mark ({m34}) is set")
+    b3 = xff_client(BASE + 1, BIG)
+    ok(isinstance(b3, Wisp), "C (i): one probe connection with 3 streams from a second address does not arm the rule")
+    for w in (b2, b3):
+        if isinstance(w, Wisp): w.close()
+    # (ii) the second address grows to the floor: the big address gets no new connection, everyone else does
+    for sid in range(5000, 5000 + need): big.send(4, sid, b"\x02")
+    time.sleep(0.5)
+    udp_streams(small, 10, floor)
+    time.sleep(2.5)
+    used = metric(p, "fds")
+    ok(used >= m34 and used < m78, f"C: {used} fds: between the share mark and the host mark")
+    r = xff_client(BASE + 1, BIG)
+    ok(isinstance(r, str) and " 429 " in r, f"C (ii): the big address is refused with 429 ({r if isinstance(r, str) else 'connected'})")
+    s2 = xff_client(BASE + 1, SMALL)
+    n1 = xff_client(BASE + 1, "192.0.2.99")
+    ok(isinstance(s2, Wisp) and isinstance(n1, Wisp), "C (ii): the small address and a new address still connect")
+    udp_streams(big, 9000, 2); time.sleep(0.3)
+    ok(metric(p, "fds") == used + 2 + 2, "C: the big address's open connection still opens streams")
+    ok(metric(p, "refuse_share_conns", False) == 1, f"C: refuse_share_conns={metric(p, 'refuse_share_conns', False)} (1)")
+    warn = [l for l in srvlog(p).splitlines() if "--conn-share: one address holds" in l]
+    ok(len(warn) == 1 and "Fix:" in warn[0] and BIG not in warn[0], f"C: {len(warn)} warning line with the fix and without the address")
+    arm = [l for l in srvlog(p).splitlines() if "--conn-share is armed" in l]
+    ok(len(arm) >= 1, f"C: the mark crossing is logged ({len(arm)} line)")
+    # the host mark: more fds from the small addresses up to 7/8: every new connection is reset at accept
+    udp_streams(n1, 1, m78 - metric(p, "fds") + 4); time.sleep(0.5)
+    ok(metric(p, "fds") >= m78, f"C: {metric(p, 'fds', False)} fds: the host mark ({m78}) is set")
+    res = [attempt(BASE + 1) for _ in range(5)]
+    ok(res == ["reset"] * 5, f"C: --fd-admission resets new connections at the host mark ({res})")
+    ok(metric(p, "refuse_mark_conns") == 5, f"C: refuse_mark_conns={metric(p, 'refuse_mark_conns', False)} (5)")
+    ok(small.echo(1, b"x") is not None and big.closed(9001, 0.3) is None, "C: open connections go on")
+    warn = [l for l in srvlog(p).splitlines() if "--fd-admission: new connections are reset" in l]
+    ok(len(warn) == 1 and "Fix:" in warn[0], f"C: {len(warn)} warning line for the host mark")
+    for w in (big, small, s2, n1): w.close()
+    time.sleep(0.6)
+    ok(metric(p, "fds") == 0 and nfd(p) == idle_fds, f"C: all closed: fds={metric(p, 'fds', False)}, real fds {nfd(p)} = {idle_fds} at the start")
+    w = attempt(BASE + 1)
+    ok(isinstance(w, Wisp), "C: below the marks again connections are taken")
+    if isinstance(w, Wisp): w.close()
+    stop(p)
 # off (the default): the same shape, nothing refused before the limit itself
 p = start(BASE + 1, NOFILE, NOFILE, "--trusted-proxy", "127.0.0.1", "--max-conns-per-ip", "100000", threads=1)
 ok("--conn-share" not in srvlog(p) and "--fd-admission" not in srvlog(p), "off: the startup line has no marks")
@@ -380,7 +424,7 @@ time.sleep(2.5)
 ok(metric(p, "fds") >= m78, f"off: {metric(p, 'fds', False)} fds in use (over 7/8)")
 r1, r2 = xff_client(BASE + 1, BIG), attempt(BASE + 1)
 ok(isinstance(r1, Wisp) and isinstance(r2, Wisp), "off: the big address and a plain client still connect")
-ok(metric(p, "refuse_share_conns") == 0 and metric(p, "refuse_mark_conns", False) == 0, "off: no share or mark refusal")
+ok((v2mode.V2 or metric(p, "refuse_share_conns") == 0) and metric(p, "refuse_mark_conns", not v2mode.V2) == 0, "off: no share or mark refusal")
 stop(p)
 
 print("ALL PASS" if fails == 0 else f"{fails} FAILED")

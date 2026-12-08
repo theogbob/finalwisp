@@ -5,8 +5,10 @@ Cases: socket mode (default 660, --unix-mode), Wisp over the unix socket and TCP
 ws:// beside a TLS TCP listener, --max-conns and the unix peer's X-Forwarded-For (per-IP key; no header = not charged),
 the forced hand-over (clients per worker epoll from /proc fdinfo), --log-conns ip=unix, the stale / live / crashed /
 regular-file / second-instance (flock) cases, the file removed at SIGTERM, refusals (--unix-mode alone, bad paths),
-splice into the unix socket (strace), and Caddy reverse_proxy unix/ (the use case)."""
+splice into the unix socket (strace), and Caddy reverse_proxy unix/ (the use case).
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py): no --log-conns lines, no --download-rate."""
 import base64, os, re, shutil, signal, socket, ssl, stat, struct, subprocess, sys, tempfile, threading, time
+import v2mode
 
 BIN, BASE = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 D = tempfile.mkdtemp(prefix="fw-unix-")
@@ -43,7 +45,7 @@ ECHO, BL = serve(echo), serve(blast)
 class Srv:
     def __init__(self, *args, wrap=()):
         self.logf = open(os.path.join(D, f"srv{time.monotonic_ns()}.log"), "w+")
-        self.p = subprocess.Popen([*wrap, BIN, str(BASE), "--allow-loopback", "--log-level", "debug", *args], stdout=self.logf, stderr=subprocess.STDOUT)
+        self.p = subprocess.Popen(v2mode.args([*wrap, BIN, str(BASE), "--allow-loopback", "--log-level", "debug", *args]), stdout=self.logf, stderr=subprocess.STDOUT)
         for _ in range(200):
             if "capabilities:" in self.log() or self.p.poll() is not None: break
             time.sleep(0.05)
@@ -188,7 +190,8 @@ ok(r.returncode == 1 and "--listen-unix" in r.stderr, "a missing directory is a 
 s = Srv("--listen-unix", U, "--tls-cert", CERT, "--tls-key", KEY, "--download-rate", "10M")
 w = Wisp(unix_sock()); ok(w.echo_ok(), "with --tls-cert: the unix socket stays plain ws://"); w.close()
 w = Wisp(tcp_sock(), tls=True); ok(w.echo_ok(), "with --tls-cert: TCP is TLS"); w.close()
-ok("--download-rate does not cap --listen-unix clients" in s.log(), "--download-rate warns that unix clients are not paced")
+if v2mode.V2: v2mode.skip("--download-rate warns that unix clients are not paced (dropped in v2)")
+else: ok("--download-rate does not cap --listen-unix clients" in s.log(), "--download-rate warns that unix clients are not paced")
 s.stop()
 
 # ---- --max-conns covers unix; the unix peer's XFF is believed (per-IP key); no header = not charged; ip=unix
@@ -200,10 +203,13 @@ ok(outcome(lambda: Wisp(unix_sock())) in ("reset", "closed"), "--max-conns 3: th
 ok((metric(s, "realip_missing") or 0) >= 1, "realip_missing for the client without a header")
 for x in (a, b, c_): x.close()
 time.sleep(0.5)
-log = s.log()
-ok(re.search(r"ev=conn_close .* ip=9\.9\.9\.9 via=unix ", log) is not None, "--log-conns: a unix client with XFF: ip=9.9.9.9 via=unix")
-ok(re.search(r"ev=conn_close .* ip=unix .*why=", log) is not None, "--log-conns: a unix client without a header: ip=unix")
-ok(re.search(r"ev=conn_refused .* ip=unix why=limit", log) is not None, "--log-conns: the --max-conns refusal: ip=unix")
+if v2mode.V2:
+    v2mode.skip("--log-conns lines for unix clients (dropped in v2)")
+else:
+    log = s.log()
+    ok(re.search(r"ev=conn_close .* ip=9\.9\.9\.9 via=unix ", log) is not None, "--log-conns: a unix client with XFF: ip=9.9.9.9 via=unix")
+    ok(re.search(r"ev=conn_close .* ip=unix .*why=", log) is not None, "--log-conns: a unix client without a header: ip=unix")
+    ok(re.search(r"ev=conn_refused .* ip=unix why=limit", log) is not None, "--log-conns: the --max-conns refusal: ip=unix")
 s.stop()
 
 # ---- the forced hand-over: 40 unix clients spread over 4 workers (EPOLLEXCLUSIVE alone puts them on one)

@@ -69,9 +69,11 @@ fi
 export CARGO_TARGET_DIR="$root/server/target"
 unset CARGO_BUILD_BUILD_DIR # intermediate files under the target dir too, so the path remap below covers them
 # 40.02 reproducible release: the binary must not depend on WHERE it is built (repo path, $HOME, cache dirs), only on the
-# source, the toolchain (rust-toolchain.toml) and the build image's gcc/binutils/glibc (recorded in BUILDINFO). A laptop build
+# source, the toolchain (rust-toolchain.toml) and the build image's cc/binutils/glibc (recorded in BUILDINFO). A laptop build
 # and the Forgejo clean-lane build of the same commit then have the same md5. RUSTFLAGS from the environment or a cargo config
 # are ignored on purpose (deliberate: no host-specific codegen such as target-cpu=native in a release).
+export CC="${CC:-clang}"
+command -v "$CC" >/dev/null 2>&1 || { echo "release.sh: C compiler '$CC' not found (install clang, or set CC=...)" >&2; exit 1; }
 cargo_home=$(readlink -f "${CARGO_HOME:-$HOME/.cargo}")
 sysroot=$(rustc --print sysroot)
 remap="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$root=/finalwisp"
@@ -95,7 +97,10 @@ for f in $fs; do
 done
 extra=${extra# }
 features=$extra
-RUSTFLAGS="-C target-feature=+crt-static $remap" cargo build --release --locked --target "$TARGET" ${extra:+--features "$extra"}
+for v in $(compgen -e AWS_LC_SYS_ || true); do unset "$v"; done
+env -u HOST_CC -u TARGET_CC -u CC_x86_64_unknown_linux_gnu -u CC_x86_64-unknown-linux-gnu -u CARGO_ENCODED_RUSTFLAGS \
+    RUSTFLAGS="-C target-feature=+crt-static $remap" \
+    cargo build --release --locked --target "$TARGET" ${extra:+--features "$extra"}
 
 out="$root/server/target/$TARGET/release"
 bin="$out/finalwisp"
@@ -116,8 +121,8 @@ if [ "$shown" != "finalwisp $version" ]; then
     exit 1
 fi
 dirty=no
-# dirty = any change in server/ or in the preset file it embeds (the build inputs), tracked or untracked (target/ is ignored)
-status=$(git status --porcelain -- . ../contrib/public.conf)
+# dirty = any change in server/, build/package inputs, or packaged root files, tracked or untracked (target/ is ignored)
+status=$(git -C "$root" status --porcelain -- server rust-toolchain.toml .cargo bench/release.sh bench/package.sh NOTICE README.md 'LICENSE*' 'COPYING*')
 if [ -n "$status" ]; then
     dirty=yes
 fi
@@ -131,11 +136,12 @@ now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     echo "rustc: $rustc_v"
     echo "glibc: $glibc (link version; runtime needs no glibc, hosts lookups via built-in files dns)"
     echo "libc6-dev: $libc6dev (the package of the linked static libc.a: the md5 follows it)"
-    echo "cc: $(cc --version | head -n1)"
+    echo "cc: $("$CC" --version | head -n1)"
+    echo "link-cc: $(cc --version | head -n1)"
     echo "ld: $(ld --version | head -n1)"
     echo "target: $TARGET +crt-static"
     echo "features: ${features:-none}"
-    echo "allocator: pool (70.25; the only path since 60.18 #11)"
+    echo "allocator: block-pool (v2)"
     echo "date: $now"
     echo "md5: $md5"
 } > "$out/BUILDINFO"

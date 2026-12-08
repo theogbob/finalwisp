@@ -8,27 +8,27 @@ use it: the page opens a WebSocket to a Wisp server, and the server opens the re
 finalwisp is that server.
 
 - [Install](#install)
-- [Quick start](#quick-start): on your machine, behind nginx or Caddy, in Docker
+- [Quick start](#quick-start): on your machine, direct `wss://`, behind nginx or Caddy, in Docker
 - [Features](#features)
 - [Performance](#performance)
 - [Documentation](#documentation)
 
 ## Install
 
-finalwisp is one file for Linux on x86_64. It needs nothing else on the machine.
+finalwisp is one static binary for Linux on x86_64. It needs nothing else on the machine.
 
 ```sh
-V=v1.6.0
+V=v2.0.0
 curl -LO https://github.com/theogbob/finalwisp/releases/download/$V/finalwisp-$V-x86_64-linux.tar.gz
 curl -LO https://github.com/theogbob/finalwisp/releases/download/$V/SHA256SUMS
 tar -xzf finalwisp-$V-x86_64-linux.tar.gz
 sha256sum -c SHA256SUMS      # must print OK twice: the download, and the binary inside it
 sudo install -m 0755 finalwisp-$V-x86_64-linux/finalwisp /usr/local/bin/finalwisp
-finalwisp --version          # finalwisp 1.6.0
+finalwisp --version          # finalwisp 2.0.0
 ```
 
-All versions are on the [Releases](https://github.com/theogbob/finalwisp/releases) page. To build it yourself, see
-[Building](#building).
+All versions are on the [Releases](https://github.com/theogbob/finalwisp/releases) page. To build it yourself (Linux,
+macOS, or BSD), see [Building](#building).
 
 ## Quick start
 
@@ -44,23 +44,36 @@ To check that it runs, in a second terminal:
 
 ```sh
 curl http://127.0.0.1:6001/
-# finalwisp: this is a Wisp server
+# finalwisp/2.0.0: this is a Wisp server
 ```
 
-### 2. A public server behind nginx or Caddy
+### 2. Direct `wss://` (recommended for public servers)
 
-Browsers do not let a page that was loaded over `https://` open a `ws://` connection to another machine. So a
-public server needs `wss://`. The usual way: a reverse proxy holds the certificate and port 443, and finalwisp stays
-on `127.0.0.1`.
+Browsers do not let a page loaded over `https://` open a `ws://` connection to another machine, so a public server
+needs `wss://`. finalwisp includes built-in pure-userspace TLS 1.3 and 1.2 (no `tls` kernel module required; works in
+Docker, on Linux 5.15+, macOS, and BSD):
 
 ```sh
-finalwisp --preset public --trusted-proxy 127.0.0.1
+finalwisp --public --listen 0.0.0.0:443 --tls-cert fullchain.pem --tls-key privkey.pem
 ```
 
-- `--preset public` turns on the built-in settings for a server that anyone can reach.
+Sharing port 443 with an existing website (Caddy or nginx)? finalwisp can sit on `:443` in front of your web server
+with zero-copy L4 passthrough (`--sni-passthrough` + `--sni-alpn-split`), terminating Wisp `wss://` locally while
+forwarding HTTP/2 web traffic and ACME challenges straight through with PROXY protocol v2. See
+[Built-in TLS](docs/tls.md#sharing-port-443-with-a-website).
+
+### 3. Behind nginx or Caddy
+
+If you prefer a reverse proxy to hold port 443 and certificates while finalwisp stays on `127.0.0.1`:
+
+```sh
+finalwisp --public --trusted-proxy 127.0.0.1
+```
+
+- `--public` turns on the built-in DoS limits sized for high-volume public sites (50-100+ TB/mo scale).
 - `--trusted-proxy 127.0.0.1` lets finalwisp read each client's real address from the proxy.
 
-Caddy (it gets the certificate itself):
+Caddy (handles certificates automatically):
 
 ```caddy
 wisp.example.com {
@@ -68,84 +81,74 @@ wisp.example.com {
 }
 ```
 
-nginx: use the [server block](docs/reverse-proxy.md#nginx) of the reverse proxy page.
+nginx: use the [server block](docs/reverse-proxy.md#nginx) in the reverse proxy guide. Clients connect to
+`wss://wisp.example.com/`.
 
-Clients then use `wss://wisp.example.com/`.
-
-Next steps:
-
-- [Reverse proxy](docs/reverse-proxy.md): full nginx and Caddy files, Cloudflare, client addresses.
-- [Run it as a service](docs/service.md): the systemd unit in [`contrib/finalwisp.service`](contrib/finalwisp.service).
-- [Securing a public server](docs/public-server.md): what the preset covers, and what it does not.
-- No reverse proxy? finalwisp can do TLS itself:
-  `finalwisp --preset public --host 0.0.0.0 --port 443 --tls-cert fullchain.pem --tls-key privkey.pem`
-  (needs the kernel's `tls` module, see [built-in TLS](docs/tls.md)).
-
-### 3. Docker
+### 4. Docker
 
 ```sh
-# open to everyone: plain ws:// on port 6001 of every address of the host, IPv4 and IPv6
-docker run -d --name finalwisp -p 6001:6001 --stop-timeout 35 ghcr.io/theogbob/finalwisp:latest
+# plain ws:// on port 6001
+docker run -d --name finalwisp -p 6001:6001 --stop-timeout 35 --memory 1g ghcr.io/theogbob/finalwisp:latest
 
-# behind nginx or Caddy on the same host: only the host can reach it, and the Docker bridge gateway is trusted
-docker run -d --name finalwisp -p 127.0.0.1:6001:6001 --stop-timeout 35 ghcr.io/theogbob/finalwisp:latest \
+# built-in wss:// (no host kernel modules needed)
+docker run -d --name finalwisp -p 443:6001 --stop-timeout 35 --memory 1g \
+  -v /etc/finalwisp/tls:/tls:ro ghcr.io/theogbob/finalwisp:latest \
+  --host 0.0.0.0 --port 6001 --tls-cert /tls/fullchain.pem --tls-key /tls/privkey.pem
+
+# behind nginx or Caddy on the same host
+docker run -d --name finalwisp -p 127.0.0.1:6001:6001 --stop-timeout 35 --memory 1g ghcr.io/theogbob/finalwisp:latest \
   --host 0.0.0.0 --port 6001 --trusted-proxy 172.17.0.1
 ```
 
-Use one of the two. The image starts with `--preset public`. [Docker](docs/service.md#docker) explains both lines
-and has the rest: options, memory, open files, TLS.
+The image starts with `--preset public`. [Docker](docs/service.md#docker) covers options, memory, open files, and TLS.
 
 ## Features
 
-- Wisp v1 and v2, TCP and UDP streams, password and key authentication
-- `wss://` with kernel TLS (TLS 1.2 and 1.3)
-- One preset for a public server (`--preset public`)
-- Host, port and address allow and block lists; private, loopback and SMTP blocking
-- Limits: connections in total and per IP, streams per connection, new streams per second, upload and download caps
-- A memory budget that follows the cgroup limit
-- Real client IPs from `X-Forwarded-For` or the PROXY protocol, and a Unix socket listener
-- An outbound SOCKS5 or HTTP proxy for every stream (works with Tor, `.onion` included)
-- Built-in DNS resolver with short timeouts, or the system's
-- Prometheus metrics and per-connection logs
-- Graceful shutdown, certificate reload on SIGHUP
-- Every option can also live in a config file (`--config`)
+- **Wisp v1 and v2:** TCP and UDP streams, password (`0x02`) and ed25519 key (`0x03`) authentication, default
+  versioned MOTD (`0x04`) and HTTP `Server:` header (customizable or disableable), legacy wsproxy (`/p/host:port`).
+- **Built-in pure-userspace TLS 1.3 and 1.2:** powered by `rustls` with post-quantum `X25519MLKEM768` handshakes
+  (`aws-lc-rs`) and CPU-matched record AEAD (`--tls-crypto auto|aws-lc|ring`: 512-bit VAES-AVX512 via `aws-lc` on
+  Zen 4/5 & Intel SPR+, 256-bit VAES-AVX2 via `ring` on Zen 3 & Alder/Raptor Lake; AES-128-GCM, AES-256-GCM, ChaCha20),
+  full RX/TX KeyUpdate on every OS/kernel, multi-cert SNI, SIGHUP reload, and optional `:443` SNI/ALPN L4 passthrough
+  (`--sni-passthrough`, `--sni-alpn-split`). Zero `tls.ko` / kTLS dependency.
+- **Auto-tuned by default on Linux (no sysctls required):** `splice(2)` plaintext downloads, Linux `UDP_GRO` +
+  `UDP_SEGMENT` TX GSO, per-socket WAN BBR (`auto-bbr`, falls back quietly if `tcp_bbr` is absent), memory-safe TLS TX
+  `MSG_ZEROCOPY` (`auto`), automatic `SO_REUSEPORT` at `>= 16` workers, and an automatic cgroup memory budget. Every
+  default can be overridden (`--help-all`).
+- **Public-site protection (`--public`):** host, port, and CIDR allow/block lists; SSRF / own-interface / loopback /
+  private / SMTP blocking; lock-free two-level IPv6 `/64` + `/48` rate limiting; file-descriptor admission; 1 Hz cgroup
+  memory valve; in-loop nonblocking DNS with coalescing and stale-while-revalidate refresh.
+- **Hosting & observability:** real client IPs via `X-Forwarded-For` or PROXY protocol v1/v2, Unix socket listener
+  (`--listen-unix`), upstream SOCKS5/SOCKS5h/HTTP proxy (with Tor `.onion` support and optional SOCKS5 pipelining),
+  Prometheus `/metrics`, graceful `SIGTERM` drain, flat `--config` files, and a clean 18-flag `--help` (`--help-all`
+  for all 62 options).
 
 ## Performance
 
-How many times faster finalwisp is than each server (valid cells only¹):
+finalwisp 2.0.0 is a ground-up rewrite with zero heap allocations on idle or keeping-up connections (`128 B` stream,
+`256 B` connection) and a pure-userspace hybrid TLS data plane.
 
-| finalwisp vs | Throughput | Requests/s | New streams/s |
-|---|---|---|---|
-| [epoxy-server](https://github.com/MercuryWorkshop/epoxy-tls)² | 1.52–4.1× | 1.05–1.77× | 1.79–4.1× |
-| [wisp-server-python](https://github.com/MercuryWorkshop/wisp-server-python) | 1.62–6.4× | 1.94–5.1× | 2.8–5.3× |
-| [wisp-js](https://github.com/MercuryWorkshop/wisp-js) | 3.7–15.2× | 1.60–14.7× | 3.1–13.6× |
-| [wispurr](https://github.com/sylvieisnton/wispurr)³ | 1.28–2.4× | 1.36–3.1× | 2.3–3.5× |
+### Paired `v2.0.0` vs `v1.6.0` and Rust competitors (2-core VPS, loopback, `n=16` paired)
 
-- Ranges cover an 80-thread Intel Xeon Gold server and two 2-core VPSes: finalwisp 1.3.1 and the newest version of
-  every other server on 2026-11-15, each at its default or documented settings. A value is the median of 3 runs, one
-  session per machine.
-- These are loopback tests without TLS: they show what each server can push when the network is not the limit. Over a
-  real link, the link usually runs out first.
-- On the big server finalwisp moved 5.8 GiB/s of downloads and 421k requests/s; on a 2-core VPS, up to 1.8 GiB/s
-  (uploads: there the download tests ran short of TCP memory) and 57–97k requests/s.
-- finalwisp also hands memory back when the load stops: right after the heaviest test its resident memory was 25 MiB
-  on the big server and 4.1–4.5 MiB on the 2-core VPSes; the others held 872 MiB to 2.2 GiB on the big server and
-  146 MiB to 1.3 GiB on the VPSes.
-- Its peak memory under load (VmHWM) was the lowest of the servers whose runs did not crash, on all three machines. On
-  the VPSes the next lowest was epoxy-server with 163 MiB against 154 on one, and wisp-server-python with 168 MiB
-  against 125 on the other.
+- **Plain `ws://` vs `v1.6.0`:** `1.33x-1.37x` stream churn, `1.05x-1.24x` `10x10` upload, `1.07x-1.19x` single-stream
+  download, `1.12x-2.68x` `10x10` full-duplex echo with `0` TCP memory pressure, and **`3x-5x` lower peak RAM**
+  (`7-8 MiB` vs `22-117 MiB`).
+- **Encrypted `wss://` vs `v1.6.0` kTLS (13/13 paired wins across two 2-core VPSes, measured on the classical `X25519`
+  baseline):** `1.10x-1.72x` faster across upload, download, request/response, and TLS connection churn (`1.26x-1.50x`
+  faster than v2's earlier kTLS prototype at `20%-26%` lower CPU), plus **`+5.6%` to `+8.0%`** additional throughput on
+  real/bridged NIC `wss://` downloads from auto `MSG_ZEROCOPY`. Final `v2.0.0` adds post-quantum `X25519MLKEM768`
+  handshakes (falling back cleanly to classical `X25519`, with a small extra ML-KEM encapsulation cost on PQ handshakes)
+  and CPU-matched record AEAD (`--tls-crypto auto`: `ring` on non-AVX512 VAES CPUs, 512-bit `aws-lc` on AVX-512 CPUs).
+- **vs `wisp-rust` (`279ab84`) and `epoxy-server` (`63872c7`, `rewrite-perf`) on 2-core VPS:** `1.03x-1.30x` faster
+  than `wisp-rust` at `2.5x-4.3x` lower RSS (`8.4` vs `20.6-36.0 MiB`); `1.13x-1.67x` faster than `epoxy-server` across
+  download, upload, churn, and request/response.
+- **UDP & large-host scaling:** `+53.25%` bulk UDP download throughput from Linux `UDP_GRO` (`7.1x` `recvmmsg`
+  coalescing); `55.0 GiB/s` (`440 Gbps`) loopback download at `143.5 MiB` RSS on a 64-core EPYC; `29.6 MiB` RSS for
+  100,000 idle connections (`70.8 MiB` with `--public` rate tables active).
+- **`:443` SNI/ALPN fronting vs Caddy L7 reverse proxy:** `3.80x` download, `3.25x` upload, `3.15x` connection churn,
+  and `1.68x` request/response (`< 1%` off direct TLS).
 
-Full tables and method: [benchmarks](docs/benchmarks.md).
-
-¹ Valid cells only: a test is left out of a range where the kernel ran short of TCP memory during it (some bulk tests
-on the VPSes), and where either server moved no data, reported errors or had crashed.
-
-² Built from its repository as its README says, epoxy-server crashed under load on both VPSes (a panic in its
-tokio-websockets 0.12.0), and the tests after a crash had no server, so they have no value. Its numbers here are for
-the same commit with tokio-websockets 0.12.3, which did not crash. Details: [benchmarks](docs/benchmarks.md#notes).
-
-³ The tested version fixed the data-loss and flow-control bugs of the version tested before. It does not answer the
-Wisp v2 subprotocol, so a Wisp v2 client falls back to Wisp v1 with it.
+Full tables, methodology, and earlier 5-server showdown numbers: [benchmarks](docs/benchmarks.md).
 
 ## Documentation
 
@@ -154,34 +157,33 @@ Start at the [documentation index](docs/README.md). The short list:
 | I want to ... | page |
 |---|---|
 | install it and run it for the first time | [Getting started](docs/getting-started.md) |
-| put it behind nginx, Caddy or Cloudflare | [Reverse proxy](docs/reverse-proxy.md) |
-| serve `wss://` without a proxy | [Built-in TLS](docs/tls.md) |
-| run it under systemd, Docker or Kubernetes | [Run it as a service](docs/service.md) |
+| serve `wss://` directly or front Caddy/nginx on `:443` | [Built-in TLS](docs/tls.md) |
+| put it behind nginx, Caddy, or Cloudflare | [Reverse proxy](docs/reverse-proxy.md) |
+| run it under systemd, Docker, or Kubernetes | [Run it as a service](docs/service.md) |
 | open it to the public | [Securing a public server](docs/public-server.md) |
 | send all traffic through a proxy or Tor | [Upstream proxy and Tor](docs/upstream-proxy.md) |
 | read the logs and the metrics | [Logs and metrics](docs/logs-metrics.md) |
-| plan memory, or run on a small host | [Memory](docs/memory.md) |
+| plan memory or run on a small host | [Memory](docs/memory.md) |
 | fix a problem | [Troubleshooting](docs/troubleshooting.md) |
-| look up an option | [Configuration reference](docs/configuration.md), or `finalwisp --help` |
+| look up an option | [Configuration reference](docs/configuration.md), `finalwisp --help`, or `finalwisp --help-all` |
 | see or repeat the benchmarks | [Benchmarks](docs/benchmarks.md), [Benchmarking](docs/benchmarking.md) |
 
-## Limits
+## Platforms & Limits
 
-- Linux on x86_64 only.
-- Built-in `wss://` needs kTLS (the `tls` kernel module). Without it, use a reverse proxy for TLS.
-- Download caps are per connection, not per client IP.
-- Idle memory creeps up a little after load peaks (allocator retention, with no proven ceiling). It resets on restart.
-  Long soak tests found no leak.
-
-[Known limits](docs/troubleshooting.md#known-limits) lists the rest.
+- **Primary target:** Linux x86_64 (5.15+ / 6.1+ / 6.8+ / 7.x; official static release binaries).
+- **Other Unix platforms:** Compiles and runs on macOS and FreeBSD via a thin `poll(2)` fallback backend (including full
+  `ws://` and built-in `wss://`).
+- **Known limits:** See [Troubleshooting: known limits](docs/troubleshooting.md#known-limits).
 
 ## Building
 
 ```sh
-bench/release.sh   # static, reproducible build; needs rustup, gcc and static glibc
+bench/release.sh   # static, reproducible Linux x86_64 build; needs rustup, clang, and static glibc (libc6-dev)
 ```
 
-Same commit, same toolchain, same `libc6-dev` package: same binary, byte for byte. Details: [build it yourself](docs/getting-started.md#build-it-yourself).
+Same commit, same toolchain, same `clang` and `libc6-dev` package: same binary, byte for byte. On macOS or FreeBSD,
+build directly with `cd server && cargo build --release --locked`. Details:
+[build it yourself](docs/getting-started.md#build-it-yourself).
 
 ## Help and security
 
@@ -190,4 +192,4 @@ Questions and bugs: open an [issue](https://github.com/theogbob/finalwisp/issues
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](LICENSE) (third-party notices in [NOTICE](NOTICE))

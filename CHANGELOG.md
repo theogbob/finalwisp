@@ -1,5 +1,80 @@
 # Changelog
 
+## v2.0.0
+
+A ground-up v2 rewrite focused on cutting codebase complexity (~16,000 production lines vs ~27,400 in v1.6.0),
+dropping the kernel TLS (`tls.ko`) requirement, eliminating per-connection heap buffers, and enabling Linux
+performance features automatically with a simpler CLI.
+
+### Highlights
+
+- **Built-in pure-userspace hybrid TLS (`rustls` + `aws-lc-rs` / `ring`) replaces kTLS.** `wss://` now works out of the
+  box on Linux 5.15+/6.8+/7.x, Docker containers, macOS, and FreeBSD with no `modprobe tls` kernel module required.
+  Handshakes negotiate post-quantum `X25519MLKEM768` (with classical `X25519` fallback) via `aws-lc-rs`, while record
+  AEAD auto-selects the fastest SIMD implementation per CPU (`--tls-crypto auto|aws-lc|ring`: `ring` 256-bit VAES-AVX2
+  on Zen 3 / Alder-Raptor Lake without AVX-512, `aws-lc` 512-bit VAES-AVX512 on Zen 4/5 / SPR+ and other CPUs). Full
+  TLS 1.3 RX and TX `KeyUpdate` works on every OS and kernel, stateless `aws-lc-rs` `Ticketer` session resumption is
+  enabled by default, and server cipher preference (`AES-128-GCM > AES-256-GCM > ChaCha20`) is default on AES-capable
+  CPUs. In paired multi-box VPS benchmarks, pure-userspace `wss://` swept 13/13 cells over v1.6.0 kTLS (`1.10x-1.72x`
+  faster, `20%-26%` lower CPU than earlier kTLS v2).
+- **Zero-allocation connection core (`128 B` stream, `256 B` connection).** Idle and keeping-up connections own zero
+  heap buffers, replacing v1's custom mmap allocator and 4-stage trim ladder with one 2 MiB THP read scratch per
+  worker, a bounded 32 KiB `BlockPool`, a process-wide atomic `PipePool`, a 1 Hz cgroup `memory.current` valve, and a
+  same-destination IPv4 `tcp_disconnect()` socket recycle pool. Peak RAM under load drops `3x-5x` (`~7-8 MiB` on
+  2-core VPS tests; `29.6 MiB` RSS for 100,000 idle connections).
+- **Auto-tuned Linux defaults (no tuning flags or sysctls required):**
+  - **Linux `UDP_GRO` receive splitting + `UDP_SEGMENT` TX GSO** enabled by default on Linux (`+53.25%` bulk UDP
+    download; automatic per-stream fallback on unsupported kernels; `--no-udp-gso` to disable).
+  - **WAN BBR (`--tcp-cc auto-bbr`, default):** applies per-socket `TCP_CONGESTION = "bbr"` on non-proxy WAN clients
+    when the kernel has `tcp_bbr` loaded, falling back quietly to the system default otherwise (`--tcp-cc system|bbr`
+    to override).
+  - **Auto-safe TLS TX `MSG_ZEROCOPY` (`--tls-tx-zerocopy auto`, default):** enables `MSG_ZEROCOPY` for bulk `wss://`
+    downloads (`>= 16 KiB` payloads) when `RLIMIT_MEMLOCK`, `SO_ZEROCOPY`, and the memory budget allow, with bounded
+    per-worker slots, orphan caps, and automatic demotion on copy fallback or `ENOBUFS` (`+5.6%` to `+8.0%` on
+    `virtio-net` and bridged `veth`; `on|off` to override).
+  - **Automatic `SO_REUSEPORT` (`>= 16` workers):** enables per-worker `SO_REUSEPORT` listeners on large hosts with an
+    exclusive-bind startup check (`--reuseport` / `--no-reuseport` to override).
+- **Share `:443` with Caddy or nginx (`--sni-passthrough` + `--sni-alpn-split`).** Optional zero-copy L4 `splice()`
+  SNI and ALPN router with PROXY protocol v2 lets finalwisp sit on `:443` in front of an existing web server,
+  terminating Wisp `wss://` locally while forwarding HTTP/2 web traffic and ACME `acme-tls/1` challenges raw
+  (`1.68x-3.80x` faster than Caddy L7 proxying).
+- **Non-scary tiered CLI and default deployment identification:**
+  - `--help` shows 18 everyday flags with a Quickstart and auto-tuned summary; `--help-all` lists all 62 grouped
+    options and tuning overrides.
+  - Wisp v2 `INFO` advertises a default versioned MOTD (`finalwisp/2.0.0`, customizable via `--motd TEXT`, disableable
+    via `--no-motd` or `--motd ""`).
+  - HTTP responses (`101`, `200`, `400`, `403`, `426`, `429`) carry `Server: finalwisp/2.0.0` and a versioned `200 OK`
+    `text/plain` banner by default (`--no-server-header` to omit both).
+- **In-loop nonblocking DNS, lock-free two-level `/64`+`/48` GCRA rate limiting, and `epoxy` over-credit protection.**
+  Replaces v1's 16-thread `getaddrinfo` pool with single-flight in-loop worker DNS (RFC 8305 family interleaving,
+  stale-while-revalidate refresh, trust-gated socket pooling), lock-free atomic rate tables, and bounded upload credit
+  v3 (`BEHIND_PROXY` RTT detection + `HPAUSED` hysteresis for clients that over-send past credit).
+- **Optional SOCKS5 pipelining (`--upstream-pipeline`)** cuts SOCKS5 stream setup from 4 RTTs to 2 RTTs.
+- **Cross-platform Unix fallback:** Thin `poll(2)` engine compiles and runs on macOS and FreeBSD (plain `ws://` and
+  built-in `wss://`).
+
+### Breaking Changes from v1.6.0
+
+- **CLI flags consolidated:** Dropped ~60 legacy/redundant v1 flags including `--balance`, `--auto-balance`,
+  `--conn-share`, `--stream-share`, `--stream-pool`, `--tcpmem-share`, `--tcpmem-adapt`, `--unread-close`,
+  `--port-share`, `--dest-failfast`, `--net-watch`, `--dns-reserve`, `--dns-share`, `--dns-threads`,
+  `--download-rate`, `--upload-rate`, `--upload-rate-per-stream`, `--upload-rate-per-ip`, `--stream-rate-per-dest`,
+  `--stream-rate-per-dest-minute`, `--log-conns`, `--log-streams`, `--tls-rekey-records`, `--print-preset`, and
+  `--help TOPIC` (use `--help` / `--help-all` and `--show-config`). `--public` is now a first-class shorthand for
+  `--preset public` and sets public-scale connection, stream, and rate limits (`100k` conns, `1024` streams/conn,
+  `4096` conns/IP, `2000/4096` conn rate, `20000/65536` stream rate, `fd-admission`, `block-smtp`, auto `mem-budget`).
+- **Default Wisp v2 `INFO` and HTTP headers:** v2 sends MOTD `finalwisp/2.0.0` and `Server: finalwisp/2.0.0` by
+  default (pass `--no-motd --no-server-header` for silent v1.6.0 wire headers).
+- **Reproducible release builds (`bench/release.sh`) now default to `clang`** (matching CI) rather than `gcc`.
+- **Stricter IPv6 CIDR family isolation, auth replacement, and host-policy matching:**
+  - IPv6 CIDRs (including `::/0` and prefixes shorter than `/96`) now match only canonical IPv6 addresses and no longer
+    match IPv4 or IPv4-mapped (`::ffff:x.x.x.x`) peers in `--allow-dest`, `--block-dest`, `--trusted-proxy`, and
+    `--proxy-protocol-from`. List both `0.0.0.0/0` and `::/0` if dual-stack matching is intended.
+  - Repeating `--auth-file` or `--password` (including CLI overriding `--config`) now replaces the active auth source
+    instead of merging credentials.
+  - Non-canonical legacy IPv4 forms (`127.1`, `0x7f000001`, octal) are now checked against `--allow-host`/`--block-host`
+    rules (while still blocked by `--no-direct-ip`) rather than bypassing host lists as IP literals.
+
 ## v1.6.0
 
 A minor release because the way download streams move data changed: with the priority lane (the default), a download

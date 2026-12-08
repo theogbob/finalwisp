@@ -18,7 +18,7 @@ bench/results/wispmark-cfg/
 baselines/wispurr/wispurr
 baselines/wispurr/wispurr-*
 tests/certs/
-bench/tlscmp/*.pem
+bench/legacy/tlscmp/*.pem
 bench/results/b1/fw-*
 bench/results/b1/wbench
 bench/results/b1/certs/
@@ -30,3 +30,4 @@ bench/results/compat-*/
 # 40.02 release packaging output (bench/package.sh) and docker build context
 /pkg/
 /scramjet/
+.review/

@@ -1,8 +1,42 @@
 # Benchmarks
 
-How finalwisp compares with the other Wisp servers on the same machine, under the same load. The short version is in
-the [README](../README.md#performance). This page has every number, the method, and the caveats you need to read
-them. To run the same tests yourself, see [benchmarking](benchmarking.md).
+How finalwisp compares with other Wisp servers on the same hardware under identical loads. The short summary is in the
+[README](../README.md#performance). To run the same tests yourself, see [benchmarking](benchmarking.md).
+
+## v2.0.0 Paired Results (Multi-Box Tier 2, `n=16` Balanced A/B)
+
+Measured on two 2-core AMD EPYC VPSes (VPS A: EPYC Milan with VAES, Linux 6.8; VPS B: EPYC Rome, Linux 6.8) inside
+capped systemd units, plus a 64-core AMD EPYC host and 2-VM `virtio-net` / bridged `veth` setups for NIC-path features.
+Paired ratios use Hodges-Lehmann medians with 90% confidence intervals (`wispsuite.stats.compare`), zero errors.
+
+### Encrypted `wss://` (Pure-Userspace `ring` TLS vs `v1.6.0` kTLS — 13/13 Paired Wins)
+
+| Box & Cell | `v2.0.0` vs `v1.6.0` | Notes |
+|---|---|---|
+| VPS A (Milan VAES) `wss://` (6 cells: ul/dl/echo/rr/connchurn) | **`1.10x – 1.72x` WIN** | Also `1.26x – 1.50x` faster than v2's earlier kTLS build at `-20%` to `-26%` CPU |
+| VPS B (Rome non-VAES) `wss://` (4 cells: ul/dl/rr/connchurn) | **`1.11x – 1.20x` WIN** | Zero `tls.ko` kernel module required |
+| Real/bridged NIC `wss://` downloads (`--tls-tx-zerocopy auto`) | **`+5.6%` to `+8.0%`** | Measured on 2-VM `virtio-net` (`1x4`, `10x10`) and bridged `veth`, `0` copied |
+
+*Note on hybrid TLS (`--tls-crypto auto`):* The VPS table above was measured on the classical `X25519` `ring` baseline before switching handshakes to `aws-lc-rs`. Final `v2.0.0` keeps `ring` record AEAD automatically on VAES-AVX2 CPUs without AVX-512 (like VPS A Milan), switches record AEAD to 512-bit `aws-lc` on AVX-512 CPUs (Zen 4/5, Intel SPR+), and negotiates post-quantum `X25519MLKEM768` with PQ-capable clients (with classical `X25519` fallback; PQ handshakes carry a slightly larger `ServerHello` and one ML-KEM encapsulation compared to classical `X25519`).
+
+### Plain `ws://` (`v2.0.0` vs `v1.6.0`, `wisp-rust 279ab84`, `epoxy-server 63872c7`)
+
+| Comparison (2-core VPS, loopback) | Download | Upload `10x10` | Stream churn | RR `10x10` | Memory (`VmHWM`) |
+|---|---|---|---|---|---|
+| `v2.0.0` vs `v1.6.0` | `1.05x – 1.19x` | `1.05x – 1.24x` | `1.33x – 1.37x` | `1.00x – 1.03x` | **`7–8 MiB`** vs `22–117 MiB` (**3–5x leaner**; `echo 10x10` `1.12x–2.68x` with `0/16` pressure) |
+| `v2.0.0` vs `wisp-rust` (`279ab84`) | `1.05x` (tie) | `1.20x` WIN | `1.30x` WIN | `1.03x` WIN | **`8.4 MiB`** vs `20.6–36.0 MiB` (**2.5–4.3x leaner**) |
+| `v2.0.0` vs `epoxy-server` (`63872c7`) | `1.67x` WIN | `1.47x` WIN | `1.44x` WIN | `1.13x` WIN | — |
+
+### Feature & Scaling Measurements
+
+- **UDP bulk download (`UDP_GRO`, Linux 2-netns `veth`, `n=16`):** **`+53.25%`** (`972 -> 1,488 MiB/s`, `7.1x` `recvmmsg` coalescing, `p = 0.00003`).
+- **`:443` SNI/ALPN fronting (`--sni-passthrough --sni-alpn-split` vs Caddy L7 reverse proxy):** **`3.80x`** download, **`3.25x`** upload, **`3.15x`** connection churn, **`1.68x`** RR (`< 1%` off direct TLS).
+- **64-core AMD EPYC scaling:** **`55.0 GiB/s` (`440 Gbps`)** loopback download at `143.5 MiB` RSS (`0` errors); auto `SO_REUSEPORT` (`>= 16` workers) cut `64w connchurn` server CPU/conn by `36.4%` and lifted `64w` diverse churn `+39.2%`.
+- **Connection density:** 100,000 live idle connections in **`29.6 MiB` RSS** (limits off) / **`70.8 MiB` RSS** (`--public` with two-level `/64`+`/48` rate tables).
+
+---
+
+## Historical 5-Server Showdown (v1.3.1, 2026-11-15)
 
 Measured with finalwisp 1.3.1 on 2026-11-15, against the newest version of every other server on that day.
 

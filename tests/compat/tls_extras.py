@@ -3,8 +3,11 @@
 reload, close_notify both ways, TLS 1.3 KeyUpdate (client-initiated via openssl s_client, and the
 server's proactive KeyUpdate via --tls-rekey-records), --tls-cipher-order, startup errors.
 Starts its own servers on PORT, PORT+1, PORT+2.  usage: tls_extras.py FINALWISP_BINARY PORT
-Needs: `tls` kernel module, openssl, python3 (stdlib only)."""
+Needs: `tls` kernel module, openssl, python3 (stdlib only).
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py): no --tls-rekey-records (the client KeyUpdate cases
+stay), and v2's default is server cipher order AES-128-GCM > AES-256-GCM > ChaCha20."""
 import base64, fcntl, hashlib, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import v2mode
 
 BIN, PORT = os.path.abspath(sys.argv[1]), int(sys.argv[2])
 fails = 0
@@ -14,22 +17,25 @@ def ok(c, m):
     fails += 0 if c else 1
 
 D = tempfile.mkdtemp(prefix="fw-tlsx-")
-def mkcert(name, cn, san):
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                    "-days", "30", "-subj", f"/CN={cn}", "-addext", f"subjectAltName={san}",
-                    "-keyout", f"{D}/{name}.key", "-out", f"{D}/{name}.pem"], check=True, capture_output=True)
+def mkcert(name, cn, san=None):
+    cmd = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+           "-days", "30", "-subj", f"/CN={cn}"]
+    if san: cmd += ["-addext", f"subjectAltName={san}"]
+    cmd += ["-keyout", f"{D}/{name}.key", "-out", f"{D}/{name}.pem"]
+    subprocess.run(cmd, check=True, capture_output=True)
     return f"{D}/{name}.pem", f"{D}/{name}.key"
 A = mkcert("a", "a.test", "DNS:a.test,DNS:*.wild.test")
-B = mkcert("b", "b.test", "DNS:b.test")
+B = mkcert("b", "b.test", "DNS:b.test,DNS:*.sub.test")
 C = mkcert("c", "a-new.test", "DNS:a.test")
+CN_ONLY = mkcert("cnonly", "cnonly.test")
 def fp_file(pem):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(open(pem).read())).hexdigest()[:16]
-FA, FB, FC = fp_file(A[0]), fp_file(B[0]), fp_file(C[0])
+FA, FB, FC, FCN = fp_file(A[0]), fp_file(B[0]), fp_file(C[0]), fp_file(CN_ONLY[0])
 
 procs = []
 def start(port, *args):
     log = open(f"{D}/srv{port}.log", "w")
-    p = subprocess.Popen([BIN, "--port", str(port), "--allow-loopback", *args], stdout=log, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(v2mode.args([BIN, "--port", str(port), "--allow-loopback", *args]), stdout=log, stderr=subprocess.STDOUT)
     procs.append(p)
     for _ in range(60):
         try:
@@ -111,10 +117,10 @@ def ktls_lock():
 def ktls_unlock(lk, what):
     os.close(lk[0])  # closing the descriptor releases the lock (also when the script dies)
     print(f"note: kTLS counter lock ({what}): waited {lk[1]:.1f} s, held {time.monotonic() - lk[2]:.1f} s", flush=True)
-STAT = bool(tls_stat())
-if not STAT:
+STAT = False if v2mode.V2 else bool(tls_stat())
+if not STAT and not v2mode.V2:
     print("note: /proc/net/tls_stat missing (old kernel): stat n/a; the functional checks still run", flush=True)
-REKEY = "TlsRxRekeyOk" in tls_stat()  # kTLS rekey (Linux 6.14+); absent on 6.8 and where tls_stat is missing
+REKEY = True if v2mode.V2 else ("TlsRxRekeyOk" in tls_stat())  # v2 pure-userspace ring TLS supports TLS 1.3 KeyUpdate on any kernel/OS
 CLOSE_NOTIFY_IN = b"<<< TLS 1.3, Alert [length 0002], warning close_notify"  # s_client -msg
 
 class SClient:
@@ -201,12 +207,24 @@ try:
     ok(rc == 1 and "missing.pem" in err, f"startup: second pair unreadable -> exit {rc} ({err[:70]})")
     rc, err = startup("--tls-cert", A[0], "--tls-key", A[1], "--tls-cert", B[0], "--tls-key", A[1])
     ok(rc == 1, f"startup: second pair cert/key mismatch -> exit {rc} ({err[:70]})")
+    if v2mode.V2:
+        rc, err = startup("--public", "--tls-cert", A[0], "--tls-key", A[1], "--tls-rx-no-pad")
+        ok(rc == 2 and "no-pad" in err, f"startup: removed kTLS flag --tls-rx-no-pad rejected -> exit {rc} ({err[:70]})")
 
-    # ---------------------------------------------------------------- SNI: two certificates on one port
-    start(PORT, "--tls-cert", A[0], "--tls-key", A[1], "--tls-cert", B[0], "--tls-key", B[1])
-    for sni, want, what in (("b.test", FB, "B"), ("a.test", FA, "A"), ("x.wild.test", FA, "A (wildcard)"),
-                            ("B.TEST", FB, "B (case)"), ("nomatch.test", FA, "A (no match -> first)"),
-                            (None, FA, "A (no SNI -> first)")):
+    # ---------------------------------------------------------------- SNI: multi-cert on one port
+    sni_args = ["--tls-cert", A[0], "--tls-key", A[1], "--tls-cert", B[0], "--tls-key", B[1]]
+    if v2mode.V2:
+        sni_args += ["--tls-cert", CN_ONLY[0], "--tls-key", CN_ONLY[1]]
+    start(PORT, *sni_args)
+    sni_cases = [("b.test", FB, "B"), ("a.test", FA, "A"), ("x.wild.test", FA, "A (wildcard)"),
+                 ("B.TEST", FB, "B (case)"), ("nomatch.test", FA, "A (no match -> first)"),
+                 (None, FA, "A (no SNI -> first)")]
+    if v2mode.V2:
+        sni_cases += [("x.sub.test", FB, "B (wildcard)"), ("X.SUB.TEST", FB, "B (wildcard case)"),
+                      ("sub.test", FA, "A (wildcard apex non-match -> first)"),
+                      ("a.b.sub.test", FA, "A (multi-label wildcard non-match -> first)"),
+                      ("cnonly.test", FCN, "CN_ONLY (CN fallback)")]
+    for sni, want, what in sni_cases:
         got = fp(PORT, sni)
         ok(got == want, f"SNI {sni}: cert {what} [{got}]")
     p = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{PORT}", "-servername", "b.test"], input=b"",
@@ -243,22 +261,106 @@ try:
         r = f"{e.__class__.__name__} {e}"
     ok(r == "answered", f"client close_notify -> server close_notify back: {r}")
 
+    # slow-reading half-close (SHUT_WR + unread close_notify while kTLS TX queue is backpressured):
+    # server must drain its TX queue before SHUT_WR and drain the peer's close_notify before close (no RST/ragged EOF).
+    if v2mode.V2:
+        bulk_ls = socket.socket()
+        bulk_ls.bind(("127.0.0.1", 0)); bulk_ls.listen(16)
+        bulk_port = bulk_ls.getsockname()[1]
+        bulk_stop = threading.Event()
+        def bulk_srv():
+            payload = b"Z" * (256 * 1024)
+            bulk_ls.settimeout(0.2)
+            while not bulk_stop.is_set():
+                try:
+                    c, _ = bulk_ls.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    c.sendall(payload)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+        threading.Thread(target=bulk_srv, daemon=True).start()
+        clean_half = 0
+        half_errs = []
+        for trial in range(8):
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            raw.settimeout(5)
+            raw.connect(("127.0.0.1", PORT))
+            inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+            o = ctx().wrap_bio(inc, out, server_hostname="a.test")
+            try:
+                while True:
+                    try:
+                        o.do_handshake(); break
+                    except ssl.SSLWantReadError:
+                        if out.pending: raw.sendall(out.read())
+                        d = raw.recv(65536)
+                        if not d: raise OSError("eof during hs")
+                        inc.write(d)
+                o.write(upgrade_req())
+                raw.sendall(out.read())
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    d = raw.recv(65536)
+                    if not d: raise OSError("eof before 101")
+                    inc.write(d)
+                    try:
+                        while True: buf += o.read(65536)
+                    except ssl.SSLWantReadError:
+                        pass
+                # Open Wisp stream 1 to bulk_port so server queues data onto kTLS TX.
+                conn_pkt = bytes([1]) + (1).to_bytes(4, "little") + bytes([1]) + bulk_port.to_bytes(2, "little") + b"127.0.0.1"
+                o.write(frame(2, conn_pkt))
+                raw.sendall(out.read())
+                time.sleep(0.03)
+                # Send WS Close + TLS close_notify + TCP SHUT_WR while slowly draining RX.
+                o.write(frame(8, b"\x03\xe8"))
+                try: o.unwrap()
+                except ssl.SSLWantReadError: pass
+                raw.sendall(out.read())
+                raw.shutdown(socket.SHUT_WR)
+                got_zero = False; got_bytes = 0
+                while True:
+                    d = raw.recv(4096)
+                    if not d:
+                        break
+                    inc.write(d)
+                    try:
+                        while True:
+                            chunk = o.read(65536)
+                            if not chunk:
+                                break
+                            got_bytes += len(chunk)
+                    except ssl.SSLZeroReturnError:
+                        got_zero = True
+                    except ssl.SSLWantReadError:
+                        pass
+                    time.sleep(0.002)
+                if got_zero and got_bytes >= 128 * 1024:
+                    clean_half += 1
+                else:
+                    half_errs.append(f"t{trial}:zero={got_zero},bytes={got_bytes}")
+            except OSError as e:
+                half_errs.append(f"t{trial}:{e.__class__.__name__}:{e}")
+            finally:
+                raw.close()
+        bulk_stop.set(); bulk_ls.close()
+        ok(clean_half == 8, f"slow-reading half-close (SHUT_WR + close_notify) clean close: {clean_half}/8 ({half_errs[:3]})")
+
     # ---------------------------------------------------------------- client KeyUpdate (openssl s_client k / K)
     # Kernels before 6.14 (e.g. 6.8) have no kTLS rekey (no TlsRxRekeyOk in tls_stat): the new RX key
     # cannot be installed, so the documented behaviour there is a prompt close (no stall), server alive.
-    lk = ktls_lock()
+    lk = None if v2mode.V2 else ktls_lock()
     ku_t0 = time.monotonic()  # 60.12: the rate-limit check below needs all refusals inside one 60 s window
-    # 80.02: the TX counter also grows by 1 for EVERY finalwisp that starts with a TLS 1.3 certificate anywhere on the
-    # host (its startup probe sets TLS_TX twice: server/src/tls.rs probe_rekey), and such starts do not take the lock
-    # above (other steps of a parallel gate, unit-test runs). So the two TX checks do not rest on the host counter alone:
-    #  - update_not_requested wants TX +0: a +1 can be another server's start. If this connection saw no KeyUpdate from
-    #    the server (s_client -msg), the case runs again (3 tries); it fails if no try shows +0. A server that answers
-    #    with a KeyUpdate of its own fails at the first try.
-    #  - update_requested wants TX >= 1, which another server's start could give: the server's own KeyUpdate record must
-    #    also be seen on this connection (s_client -msg).
     for cmd, req in ((b"k\n", False), (b"K\n", True)):
         for attempt in (1, 2, 3):
-            st0 = tls_stat()
+            st0 = {} if v2mode.V2 else tls_stat()
             sc = SClient(PORT, "-tls1_3", "-msg")
             sc.send(upgrade_req())
             got101 = sc.wait_for(b"101 Switching Protocols")
@@ -274,7 +376,12 @@ try:
             sc.send(frame(9, b"aft2")); aft2 = sc.wait_for(b"\x8a\x04aft2")
             sku = sc.wait_for(b"<<< TLS 1.3, Handshake [length 0005], KeyUpdate", 1 if req else 0.2)  # the server's own KeyUpdate, on this connection
             alive = sc.p.poll() is None
-            sc.close(); st1 = tls_stat()
+            sc.close()
+            if v2mode.V2:
+                ok(got101 and pre and aft and aft2 and alive and sku == req,
+                   f"{what} after={aft},{aft2} alive={alive} server KeyUpdate seen={sku} (userspace TLS)")
+                break
+            st1 = tls_stat()
             drx = st1["TlsRxRekeyOk"] - st0["TlsRxRekeyOk"]; dtx = st1["TlsTxRekeyOk"] - st0["TlsTxRekeyOk"]
             rest = got101 and pre and aft and aft2 and alive and drx >= 1   # everything but the TX counter
             if rest and not req and dtx >= 1 and not sku and attempt < 3:   # only a try that is good but for the host's TX counter runs again
@@ -287,16 +394,9 @@ try:
             break
 
     # ---------------------------------------------------------------- 40.09 KeyUpdate right behind application data
-    # Records [ping A][KeyUpdate][ping B (new key)] arrive in ONE TCP segment and nothing follows. kTLS
-    # read() returns ping A short (a record of another type ends a read) with the KeyUpdate already decrypted
-    # and queued; Linux 6.14+ then polls not-readable until the new RX key is set (tls_sk_poll,
-    # key_update_pending). A server that takes the short read as "drained" (EPOLLET) never sees the KeyUpdate:
-    # pong B never comes, the connection stalls. Only the record count makes this deterministic, no timing.
-    # Variant "2 records": [ping A][KeyUpdate] in one segment, then ping C in a later segment: pong C must come
-    # (on Linux 7.2+ the kernel sends no wakeup for the queued KeyUpdate, so the server sees it only with C).
     for cmd, req in ((b"k\n", False), (b"K\n", True)):
         for tail in (True, False):
-            st0 = tls_stat()
+            st0 = {} if v2mode.V2 else tls_stat()
             px = HoldProxy(PORT); sc = SClient(px.port, "-tls1_3", "-msg")
             sc.send(upgrade_req())
             got101 = sc.wait_for(b"101 Switching Protocols")
@@ -322,22 +422,44 @@ try:
                 time.sleep(0.2); sc.send(frame(9, b"kuC1")); pb = sc.wait_for(b"\x8a\x04kuC1", 3)
             sku = sc.wait_for(b"<<< TLS 1.3, Handshake [length 0005], KeyUpdate", 1) if req else None
             alive = sc.p.poll() is None
-            sc.close(); st1 = tls_stat()
-            drx = st1["TlsRxRekeyOk"] - st0["TlsRxRekeyOk"]
-            ok(got101 and r1 and r2 and nrec == want and pa and pb and sku in (None, True) and alive and drx >= 1,
-               f"{what}: pong before={pa} after={pb} server KeyUpdate={sku} alive={alive} RX rekeys +{drx}")
+            sc.close()
+            if v2mode.V2:
+                ok(got101 and r1 and r2 and nrec == want and pa and pb and sku in (None, True) and alive,
+                   f"{what}: pong before={pa} after={pb} server KeyUpdate={sku} alive={alive} (userspace TLS)")
+            else:
+                st1 = tls_stat()
+                drx = st1["TlsRxRekeyOk"] - st0["TlsRxRekeyOk"]
+                ok(got101 and r1 and r2 and nrec == want and pa and pb and sku in (None, True) and alive and drx >= 1,
+                   f"{what}: pong before={pa} after={pb} server KeyUpdate={sku} alive={alive} RX rekeys +{drx}")
 
     # 60.12: a refused client KeyUpdate (no kernel rekey) logs ONE line per 60 s with the reason and the way out
     # (TLS at a reverse proxy, or Linux 6.14+); with kernel rekey nothing is logged
-    kul = [l for l in open(f"{D}/srv{PORT}.log").read().splitlines() if "client sent a TLS 1.3 KeyUpdate" in l]
     if REKEY:
+        if v2mode.V2:
+            # KeyUpdate spam cap: 4 rapid KeyUpdates without 1 MiB intervening app data succeed; 5th closes cleanly.
+            sc = SClient(PORT, "-tls1_3", "-msg")
+            sc.send(upgrade_req())
+            got101 = sc.wait_for(b"101 Switching Protocols")
+            sc.send(frame(9, b"fl00")); pre = sc.wait_for(b"\x8a\x04fl00")
+            for _ in range(4):
+                sc.send(b"k\n"); time.sleep(0.06)
+            sc.send(frame(9, b"fl04")); mid = sc.wait_for(b"\x8a\x04fl04", 2)
+            alive4 = sc.p.poll() is None
+            sc.send(b"k\n")
+            closed5 = sc.gone(3); cn5 = sc.wait_for(CLOSE_NOTIFY_IN, 1)
+            sc.close()
+            ok(got101 and pre and mid and alive4 and closed5 and cn5,
+               f"KeyUpdate burst cap: 4 ok (mid={mid} alive={alive4}), 5th closed={closed5} close_notify={cn5}")
+        kul = [l for l in open(f"{D}/srv{PORT}.log").read().splitlines() if "client sent a TLS 1.3 KeyUpdate" in l]
         ok(not kul, f"KeyUpdate with kernel rekey: no refusal log line ({len(kul)})")
     else:
+        kul = [l for l in open(f"{D}/srv{PORT}.log").read().splitlines() if "client sent a TLS 1.3 KeyUpdate" in l]
         took = time.monotonic() - ku_t0
         want = len(kul) == 1 if took < 55 else 1 <= len(kul) <= 2
         ok(want and "6.14" in kul[0] and "reverse proxy" in kul[0] and "1 such close(s)" in kul[0],
            f"KeyUpdate refused 6x in {took:.0f} s: {len(kul)} log line(s) (rate-limited, 1 per 60 s): {kul[:1]}")
-    ktls_unlock(lk, "client KeyUpdate cases")
+    if lk is not None:
+        ktls_unlock(lk, "client KeyUpdate cases")
 
     # ---------------------------------------------------------------- SIGHUP reload
     d2 = f"{D}/live"; os.mkdir(d2); shutil.copy(A[0], f"{d2}/c.pem"); shutil.copy(A[1], f"{d2}/k.pem")
@@ -359,19 +481,33 @@ try:
     ok(fp(PORT + 1, "a.test") == FC, "reload: cert/key mismatch -> old config kept")
     ok(old.ping(b"old2"), "reload: old connection still works after failed reloads")
     old.s.close()
+    if v2mode.V2:
+        for sni in ("a.test", "nomatch.test", None):
+            ok(fp(PORT + 1, sni) == FC, f"single-cert SNI fast path ({sni}) -> cert C")
+        w1 = Ws(PORT + 1, "nomatch.test"); ok(w1.ping(b"sc1"), "single-cert SNI fast path: upgrade + ping/pong"); w1.s.close()
 
-    # ---------------------------------------------------------------- server KeyUpdate + cipher order
-    start(PORT + 2, "--tls-cert", A[0], "--tls-key", A[1], "--tls-rekey-records", "64", "--tls-cipher-order", "server")
-    lk = ktls_lock()
-    st0 = tls_stat()
+    # ---------------------------------------------------------------- server KeyUpdate + cipher order (+ pre-101 GET)
+    p2_args = ["--tls-cert", A[0], "--tls-key", A[1], "--tls-rekey-records", "64", "--tls-cipher-order", "server"]
+    start(PORT + 2, *p2_args)
+    if v2mode.V2:
+        # Pre-101 plain GET 200 works cleanly over pure-userspace TLS 1.3.
+        s = tls_conn(PORT + 2, "a.test")
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        resp = s.recv(1024); s.close()
+        ok(resp.startswith(b"HTTP/1.1 200"), f"userspace TLS pre-101 GET -> {resp[:24]!r}")
+    lk = None if v2mode.V2 else ktls_lock()
+    st0 = {} if v2mode.V2 else tls_stat()
     w = Ws(PORT + 2); good = 0
     try:
         for i in range(600):
             good += w.ping(b"r%05d" % i)
     except (OSError, EOFError) as e:  # e.g. a KeyUpdate the kernel could not follow: bad record mac
         print(f"rekey-64 connection broke after {good} pings: {e.__class__.__name__} {e}", flush=True)
-    w.s.close(); st1 = tls_stat()
-    if REKEY:
+    w.s.close(); st1 = {} if v2mode.V2 else tls_stat()
+    if v2mode.V2:
+        ok(good == 600, f"TLS 1.3: 600 ping/pong ok={good}")
+        v2mode.skip("--tls-rekey-records: server-initiated KeyUpdate counts (dropped in v2)")
+    elif REKEY:
         drx = st1["TlsRxRekeyOk"] - st0["TlsRxRekeyOk"]; dtx = st1["TlsTxRekeyOk"] - st0["TlsTxRekeyOk"]
         ok(good == 600 and dtx >= 5 and drx >= 5,
            f"--tls-rekey-records 64: 600 ping/pong ok={good}, server TX rekeys +{dtx}, client RX rekeys (update_requested) +{drx}")
@@ -385,17 +521,22 @@ try:
                              input=b"", capture_output=True, timeout=5).stdout.decode(errors="replace")
         return next((l.split("Cipher is")[1].strip() for l in out.splitlines() if "Cipher is" in l), "?")
     pref = "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
-    ok(neg(PORT, pref) == "TLS_CHACHA20_POLY1305_SHA256", f"cipher order client (default): client prefers ChaCha20 -> {neg(PORT, pref)}")
-    ok(neg(PORT + 2, pref) == "TLS_AES_256_GCM_SHA384", f"cipher order server: client prefers ChaCha20 -> {neg(PORT + 2, pref)}")
+    first, first12 = ("TLS_AES_128_GCM_SHA256", "ECDHE-ECDSA-AES128-GCM-SHA256") if v2mode.V2 else ("TLS_AES_256_GCM_SHA384", "ECDHE-ECDSA-AES256-GCM-SHA384")
+    if v2mode.V2:
+        ok(neg(PORT, pref) == first, f"cipher order server (v2 default): client prefers ChaCha20 -> {neg(PORT, pref)}")
+    else:
+        ok(neg(PORT, pref) == "TLS_CHACHA20_POLY1305_SHA256", f"cipher order client (default): client prefers ChaCha20 -> {neg(PORT, pref)}")
+    ok(neg(PORT + 2, pref) == first, f"cipher order server: client prefers ChaCha20 -> {neg(PORT + 2, pref)}")
     pref2 = "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
     ok(neg(PORT + 2, pref2) == "TLS_AES_128_GCM_SHA256", f"cipher order server: client offers ChaCha20, AES-128 -> {neg(PORT + 2, pref2)}")
     ok(neg(PORT + 2, "TLS_CHACHA20_POLY1305_SHA256") == "TLS_CHACHA20_POLY1305_SHA256", "cipher order server: ChaCha20-only client still served")
     c12 = ctx(ssl.TLSVersion.TLSv1_2); c12.set_ciphers("ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256")
     s = c12.wrap_socket(socket.create_connection(("127.0.0.1", PORT + 2)), server_hostname="x"); c = s.cipher()[0]; s.close()
-    ok(c == "ECDHE-ECDSA-AES256-GCM-SHA384", f"cipher order server, TLS 1.2: -> {c}")
+    ok(c == first12, f"cipher order server, TLS 1.2: -> {c}")
     w = Ws(PORT + 2, maxv=ssl.TLSVersion.TLSv1_2); good = sum(w.ping(b"t%04d" % i) for i in range(200)); w.s.close()
     ok(good == 200, "TLS 1.2 with --tls-rekey-records 64: no KeyUpdate (1.3 only), 200 ping/pong ok")
-    ktls_unlock(lk, "server KeyUpdate cases")
+    if lk is not None:
+        ktls_unlock(lk, "server KeyUpdate cases")
     for p in procs:
         ok(p.poll() is None, f"server pid {p.pid} alive at the end")
 finally:

@@ -6,11 +6,77 @@
 //! Client: this process (getrusage). Host: the cpu line of /proc/stat (ticks), TcpExt TCPMemoryPressures(+Chrono),
 //! the TCP memory pages of sockstat.
 use std::collections::HashMap;
-use std::time::Instant;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 pub struct Cfg {
     pub cgroup: Option<String>,
     pub pids: Vec<u32>,
+    pub target_stats: Option<SocketAddr>,
+}
+
+pub fn resolve_target_stats(addr: &str) -> Result<SocketAddr, String> {
+    addr.to_socket_addrs()
+        .map_err(|e| format!("--target-stats {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("--target-stats {addr}: no resolved address"))
+}
+
+/// Client side of `perf stat/record -D -1 --control fifo:CTL,ACK`.
+pub struct PerfCtl {
+    ctl: std::fs::File,
+    ack_fd: std::os::fd::OwnedFd,
+}
+
+impl PerfCtl {
+    pub fn open(spec: &str) -> Result<Self, String> {
+        use std::os::fd::FromRawFd;
+        let (ctl_p, ack_p) = spec.split_once(',').ok_or_else(|| format!("--perf-ctl {spec:?}: expected CTL_FIFO,ACK_FIFO"))?;
+        let ctl = std::fs::OpenOptions::new()
+            .write(true)
+            .open(ctl_p)
+            .map_err(|e| format!("--perf-ctl open ctl {ctl_p}: {e}"))?;
+        let c_ack = std::ffi::CString::new(ack_p).map_err(|_| "--perf-ctl: NUL byte in ack path".to_string())?;
+        let raw = unsafe { libc::open(c_ack.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if raw < 0 {
+            return Err(format!("--perf-ctl open ack {ack_p}: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self { ctl, ack_fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) } })
+    }
+
+    fn cmd(&mut self, word: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        self.ctl.write_all(word).map_err(|e| format!("--perf-ctl write: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::with_capacity(32);
+        let mut buf = [0u8; 64];
+        while Instant::now() < deadline {
+            let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(50) as i32;
+            let mut pfd = libc::pollfd { fd: self.ack_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let pr = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if pr > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let n = unsafe { libc::read(self.ack_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    got.extend_from_slice(&buf[..n as usize]);
+                    if got.windows(3).any(|w| w == b"ack") {
+                        return Ok(());
+                    }
+                }
+            } else if pr > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                return Err("--perf-ctl: ack fifo closed before ack".into());
+            }
+        }
+        Err("--perf-ctl: perf did not ack within 10 s".into())
+    }
+
+    pub fn enable(&mut self) -> Result<(), String> {
+        self.cmd(b"enable\n")
+    }
+
+    pub fn disable(&mut self) -> Result<(), String> {
+        self.cmd(b"disable\n")
+    }
 }
 
 pub struct Edge {
@@ -25,6 +91,8 @@ pub struct Edge {
     pub host: Option<[u64; 8]>,
     pub press: Option<[u64; 2]>,
     pub tcp_mem: Option<u64>,
+    /// [cum_in, cum_out] from `wbench target --stats-port`
+    pub target_cum: Option<[u64; 2]>,
 }
 
 fn read(p: &str) -> Option<String> {
@@ -116,15 +184,38 @@ fn tcp_mem() -> Option<u64> {
     x.iter().position(|k| *k == "mem").and_then(|i| x.get(i + 1)).and_then(|v| v.parse().ok())
 }
 
+fn parse_u64_field(s: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let rest = &s[s.find(&pat)? + pat.len()..];
+    let digits: String = rest.chars().skip_while(|c| c.is_ascii_whitespace()).take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn target_stats(sa: SocketAddr) -> Option<[u64; 2]> {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let mut sock = TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut s = String::new();
+    let _ = sock.read_to_string(&mut s);
+    Some([parse_u64_field(&s, "cum_in")?, parse_u64_field(&s, "cum_out")?])
+}
+
+pub fn target_delta(a: &Edge, b: &Edge) -> Option<[u64; 2]> {
+    let (x, y) = (a.target_cum?, b.target_cum?);
+    (y[0] >= x[0] && y[1] >= x[1]).then_some([y[0] - x[0], y[1] - x[1]])
+}
+
 pub fn sample(c: &Cfg) -> Edge {
     let t0 = Instant::now();
+    let target_cum = c.target_stats.and_then(target_stats);
     let cg = c.cgroup.as_deref().and_then(cgroup);
     let (sched, ticks) = if c.pids.is_empty() { (None, None) } else { pids(&c.pids) };
     let cli = rusage_self();
     let host = host_cpu();
     let (press, tcp_mem) = (pressure(), tcp_mem());
     let w = t0.elapsed();
-    Edge { t: t0 + w / 2, read_us: w.as_micros() as u64, cg, sched, ticks, cli, host, press, tcp_mem }
+    Edge { t: t0 + w / 2, read_us: w.as_micros() as u64, cg, sched, ticks, cli, host, press, tcp_mem, target_cum }
 }
 
 /// 80.04: refuse at the start what would leave the server's CPU out silently (a wrong cgroup path, a dead pid)
@@ -136,6 +227,9 @@ pub fn check(c: &Cfg) -> Result<(), String> {
         if pids(&[*pid]).0.is_none() {
             return Err(format!("--cpu-pids: pid {pid} has no readable thread schedstat"));
         }
+    }
+    if let Some(sa) = c.target_stats {
+        target_stats(sa).ok_or_else(|| format!("--target-stats {sa}: could not read cum_in/cum_out"))?;
     }
     Ok(())
 }
@@ -158,9 +252,34 @@ pub fn json(a: &Edge, b: &Edge, due: (Instant, Instant)) -> String {
     if let (Some(x), Some(y)) = (&a.sched, &b.sched) {
         // per thread: the change of the threads seen at both edges, the whole count of new ones; threads that exited
         // in the window took their time with them: counted in srv_sched_lost_threads (then use the stat ticks)
-        let sum: u64 = y.iter().map(|(k, v)| v.saturating_sub(x.get(k).copied().unwrap_or(0))).sum();
+        let mut per_thread: Vec<u64> = y.iter().map(|(k, v)| v.saturating_sub(x.get(k).copied().unwrap_or(0))).collect();
+        per_thread.sort_unstable_by(|u, v| v.cmp(u));
+        let sum: u64 = per_thread.iter().sum();
         let lost = x.keys().filter(|k| !y.contains_key(*k)).count();
-        s.push_str(&format!(",\"srv_sched_ns\":{sum},\"srv_sched_lost_threads\":{lost}"));
+        let max_ns = per_thread.first().copied().unwrap_or(0);
+        // Active threads (>= 1% of busiest thread): prevents idle helper threads (e.g. fw-log/fw-hk)
+        // from distorting skew across servers with different helper thread counts.
+        let thresh = (max_ns / 100).max(1);
+        let active: Vec<u64> = per_thread.iter().copied().filter(|&ns| ns >= thresh).collect();
+        let active_sum: u64 = active.iter().sum();
+        let skew = if !active.is_empty() && active_sum > 0 {
+            let mean = active_sum as f64 / active.len() as f64;
+            active[0] as f64 / mean
+        } else {
+            1.0
+        };
+        s.push_str(&format!(
+            ",\"srv_sched_ns\":{sum},\"srv_sched_lost_threads\":{lost},\"srv_threads\":{},\"srv_active_threads\":{},\"srv_thread_ns\":[",
+            per_thread.len(),
+            active.len(),
+        ));
+        for (i, ns) in per_thread.iter().take(64).enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&ns.to_string());
+        }
+        s.push_str(&format!("],\"srv_thread_skew\":{skew:.3}"));
     }
     if let (Some(x), Some(y)) = (a.ticks, b.ticks) {
         s.push_str(&format!(",\"srv_utime\":{},\"srv_stime\":{}", y[0].saturating_sub(x[0]), y[1].saturating_sub(x[1])));
@@ -180,6 +299,9 @@ pub fn json(a: &Edge, b: &Edge, due: (Instant, Instant)) -> String {
     if let (Some(x), Some(y)) = (a.tcp_mem, b.tcp_mem) {
         s.push_str(&format!(",\"tcp_mem\":[{x},{y}]"));
     }
+    if let Some([tin, tout]) = target_delta(a, b) {
+        s.push_str(&format!(",\"target_bytes_in\":{tin},\"target_bytes_out\":{tout}"));
+    }
     s.push('}');
     s
 }
@@ -191,7 +313,7 @@ mod tests {
     #[test]
     fn self_sample_reads_proc_and_counts_own_cpu() {
         let me = std::process::id();
-        let c = Cfg { cgroup: None, pids: vec![me] };
+        let c = Cfg { cgroup: None, pids: vec![me], target_stats: None };
         let a = sample(&c);
         let mut x = 0u64;
         for i in 0..20_000_000u64 {
@@ -202,8 +324,41 @@ mod tests {
         let tot = |e: &Edge| e.sched.as_ref().unwrap().values().sum::<u64>();
         assert!(tot(&b) > tot(&a));
         assert!(check(&c).is_ok());
-        assert!(check(&Cfg { cgroup: Some("/nonexistent".into()), pids: vec![] }).is_err());
+        assert!(check(&Cfg { cgroup: Some("/nonexistent".into()), pids: vec![], target_stats: None }).is_err());
         let j = json(&a, &b, (a.t, b.t)); // lost threads may be > 0: the other tests' threads exit meanwhile
-        assert!(j.contains("\"srv_sched_ns\":") && j.contains("\"srv_sched_lost_threads\":") && j.contains("\"cli_user_us\":") && j.contains("\"host\":{\"user\":"), "{j}");
+        assert!(
+            j.contains("\"srv_sched_ns\":")
+                && j.contains("\"srv_sched_lost_threads\":")
+                && j.contains("\"srv_active_threads\":")
+                && j.contains("\"srv_thread_ns\":[")
+                && j.contains("\"srv_thread_skew\":")
+                && j.contains("\"cli_user_us\":")
+                && j.contains("\"host\":{\"user\":"),
+            "{j}"
+        );
+    }
+
+    #[test]
+    fn thread_skew_excludes_idle_helper_threads() {
+        let now = Instant::now();
+        let make = |vals: &[u64]| Edge {
+            t: now,
+            read_us: 10,
+            cg: None,
+            sched: Some(vals.iter().enumerate().map(|(i, &v)| ((1u32, i.to_string()), v)).collect()),
+            ticks: None,
+            cli: [0, 0],
+            host: None,
+            press: None,
+            tcp_mem: None,
+            target_cum: None,
+        };
+        let a = make(&[0, 0, 0, 0, 0]);
+        // 4 balanced workers at 500M ns + 1 idle helper at 100k ns (<1% of max)
+        let b = make(&[500_000_000, 500_000_000, 500_000_000, 500_000_000, 100_000]);
+        let j = json(&a, &b, (now, now));
+        assert!(j.contains("\"srv_threads\":5"), "{j}");
+        assert!(j.contains("\"srv_active_threads\":4"), "{j}");
+        assert!(j.contains("\"srv_thread_skew\":1.000"), "{j}");
     }
 }

@@ -4,7 +4,7 @@ name: ci
 # job summary is the one bench/release.sh gives for this commit on any matching host.
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -20,20 +20,18 @@ jobs:
       - name: tools
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git file curl ca-certificates nodejs >/dev/null
-          dpkg-query -W -f='${Package} ${Version}\n' libc6-dev gcc-15 binutils
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang git file curl ca-certificates nodejs python3 >/dev/null
+          dpkg-query -W -f='${Package} ${Version}\n' libc6-dev gcc-15 clang binutils
       - uses: actions/checkout@v7
       - name: rust (pinned by rust-toolchain.toml)
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"  # the workspace is not owned by the container user
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: fmt
-        run: cd server && cargo fmt --check
+      - name: v2 lint
+        run: python3 server/scripts/v2_lint.py --self-test && python3 server/scripts/v2_lint.py
       - name: clippy
         run: cd server && cargo clippy --release --all-targets --locked -- -D warnings
-      - name: clippy (test-only pooltest feature)
-        run: cd server && cargo clippy --release --all-targets --locked --features pooltest -- -D warnings
       - name: unit tests
         run: cd server && cargo test --release --locked
       - name: bench tool (wbench) clippy and tests

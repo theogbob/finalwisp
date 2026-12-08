@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """60.31 C7: a TCP peer at exactly 100:: is reset at accept with --listen-unix; ::1 and 100::1 are served. Needs root
-(the address on lo): run it in a throwaway container or netns, not in the compat suite. usage: unix_sentinel.py BIN"""
+(the address on lo): run it in a throwaway container or netns, not in the compat suite. usage: unix_sentinel.py BIN
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py): no --log-conns case and no conns_reserved counter;
+the sentinel checks are the same."""
 import os, socket, subprocess, sys, time
+import v2mode
 BIN = sys.argv[1]
 fails = 0
 def ok(c, m):
@@ -24,13 +27,15 @@ def up(src, port):
         s.close()
 def run(args, port):
     log = open(f"/tmp/fw{port}.log", "w+")
-    p = subprocess.Popen([BIN, "--host", "::", "--port", str(port), "--log-level", "debug", "--metrics-interval", "1", *args], stdout=log, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(v2mode.args([BIN, "--host", "::", "--port", str(port), "--log-level", "debug", "--metrics-interval", "1", *args]), stdout=log, stderr=subprocess.STDOUT)
     for _ in range(100):
         if "capabilities:" in open(log.name).read(): break
         time.sleep(0.05)
     return p, log
 for name, args in (("--log-conns", ["--log-conns"]), ("--trusted-proxy", ["--trusted-proxy", "10.0.0.0/8"]),
                    ("--max-conns-per-ip", ["--max-conns-per-ip", "5"])):
+    if name == "--log-conns" and v2mode.V2:  # without the flag this is the --listen-unix-alone case below
+        v2mode.skip("--log-conns case (v2 has no --log-conns: no peer read, the --listen-unix-alone case covers it)"); continue
     port = 7100 + len(name)
     p, log = run(["--listen-unix", f"/tmp/u{port}.sock", "--max-conns", "10", *args], port)
     r0, r1, r2 = up("100::", port), up("::1", port), up("100::1", port)
@@ -41,7 +46,7 @@ for name, args in (("--log-conns", ["--log-conns"]), ("--trusted-proxy", ["--tru
     kv = dict(x.split("=", 1) for x in last.split() if "=" in x)
     ok(r0 == "reset", f"{name}: TCP peer 100:: reset at accept (got {r0})")
     ok(r1 == "101" and r2 == "101", f"{name}: ::1 and 100::1 served ({r1}, {r2})")
-    ok(kv.get("refuse_sentinel") == "1" and kv.get("conns_reserved") == "0", f"{name}: refuse_sentinel={kv.get('refuse_sentinel')} conns_reserved={kv.get('conns_reserved')} (reservation released)")
+    ok(kv.get("refuse_sentinel") == "1" and (v2mode.V2 or kv.get("conns_reserved") == "0"), f"{name}: refuse_sentinel={kv.get('refuse_sentinel')} conns_reserved={kv.get('conns_reserved')} (reservation released)")
     if name == "--log-conns":
         ok("ip=100::" not in text.replace("ip=100::1", ""), "--log-conns: no line for the reset sentinel peer as a client")
 # without --listen-unix: 100:: is an ordinary peer (no sentinel, no reset)

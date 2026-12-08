@@ -14,8 +14,10 @@ usage: metrics.py BIN [--port P]
 8. --auto-balance (60.74): with 2 workers the observer thread exists, with 1 it does not; light traffic moves nothing
    (moved_conns, moved_back, moved_reset 0, no trial line); SIGTERM exits 0.
 Exit 0 = all passed, 1 = a failure.
+Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py).
 """
 import os, signal, socket, struct, subprocess, sys, threading, time
+import v2mode  # --v2: finalwisp v2 (no --auto-balance, no v1 shed/dead-peer counters)
 
 args = sys.argv[1:]
 if not args or args[0].startswith("-"):
@@ -198,6 +200,9 @@ def main():
     print("   ", m[-1] if m else "(none)")
     want = {"keyupdate_closes": 0, "accepted": 3, "close_41": 1, "close_44": 1, "close_42": 2, "dns_fail": 1, "dns_neg_hit": 1, "dns_miss": 1,
             "streams": 0, "level": 0, "refuse_admit": 0, "shed_holder": 0, "dead_peers": 0}
+    if v2mode.V2:
+        del want["shed_holder"], want["dead_peers"]
+        v2mode.skip("shed_holder / dead_peers (v1 counters of features v2 dropped)")
     for k, v in want.items():
         check(f"{k}={v}", last.get(k) == str(v), f"got {last.get(k)}")
     check("connects >= 4", int(last.get("connects", 0)) >= 4, last.get("connects"))
@@ -260,7 +265,9 @@ def main():
 
     # 8: 60.74 --auto-balance: the observer thread exists with 2 workers (none with 1: nowhere to move to); light traffic
     # moves nothing (no worker is bound) and the three counters are there at 0; SIGTERM exits 0
-    for threads, want_thread in (("2", True), ("1", False)):
+    if v2mode.V2:
+        v2mode.skip("--auto-balance (dropped in v2)")
+    for threads, want_thread in (() if v2mode.V2 else (("2", True), ("1", False))):
         p = subprocess.Popen([BIN, "--port", str(PORT), "--threads", threads, "--allow-loopback", "--log-level", "debug", "--metrics-interval", "1",
                               "--auto-balance"], stderr=subprocess.PIPE, text=True)
         servers.append(p)
@@ -300,9 +307,14 @@ def main():
         print("    level lines:", lv)
     # (host mode counts the host's TCP memory above its startup value: other programs' traffic can raise the level on a
     # busy laptop, so only the floor is checked: never level 0, the 2 accepted sockets capped at least once)
-    check("small budget: never level 0, sockets capped",
-          last.get("level") in ("1", "2", "3") and last.get("t_l0") == "0" and int(last.get("cap_apply", 0)) >= 2,
-          got[-1] if got else "")
+    if v2mode.V2:  # v2's valve follows measured use (no small-budget start at level 1, no cap_apply / t_l0 counters)
+        check("small budget: applied and reported", last.get("mem_budget") == str(32 << 20) and last.get("level") in ("0", "1", "2"),
+              got[-1] if got else "")
+        v2mode.skip("small budget starts at level 1 with cap_apply / t_l0 (v1 valve rule)")
+    else:
+        check("small budget: never level 0, sockets capped",
+              last.get("level") in ("1", "2", "3") and last.get("t_l0") == "0" and int(last.get("cap_apply", 0)) >= 2,
+              got[-1] if got else "")
     p.send_signal(signal.SIGTERM)
     p.wait(5)
     for w in ws:

@@ -10,9 +10,12 @@
 # a refused first server, an IPv6 nameserver, cancellation (a closed stream stops the retries).
 # 60.18 #16 absolute names: a server under bwrap with a resolv.conf `search corp.internal` + `options ndots:5` asks
 # only the client's name (never wiki.corp.internal), so --block-host wiki.corp.internal cannot be bypassed with "wiki".
+# Add --v2 to run it against finalwisp v2 (tests/compat/v2mode.py): its resolver runs in the event loop, so no name
+# ever waits for a resolver thread (the no-reserve case expects the start at once) and there is no reserve to print.
 import base64, os, re, socket, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hostlag import Lag, judged  # 60.74 4.5: bounds plus the measured host lag; deadline cases judged at low lag
+import v2mode
 
 BIN, BASE = sys.argv[1], int(sys.argv[2])
 PRESET = ["--preset", "public"] if sys.argv[3:4] == ["preset"] else []
@@ -361,8 +364,9 @@ for i in range(1, 17):
     wa.send(1, 1 + i, struct.pack("<BH", 1, ECHO) + f"dead{i}.test.".encode())
 time.sleep(0.2)
 r, dt = wb2.attempt(1, "okb.test.", t=9)
-if PRESET:
-    ok(r == ("data", b"ping") and dt < 1.0 + 6 * L.max(), f"preset (dns-reserve): another connection's name starts at once while a slow one holds its threads ({r}, {dt*1000:.0f} ms)")
+if PRESET or v2mode.V2:
+    tag = "v2 in-loop resolver" if v2mode.V2 else "preset (dns-reserve)"
+    ok(r == ("data", b"ping") and dt < 1.0 + 6 * L.max(), f"{tag}: another connection's name starts at once while a slow one holds its threads ({r}, {dt*1000:.0f} ms)")
 else:
     ok(r == ("data", b"ping") and dt > 1.5, f"no reserve: another connection's name waits for a thread ({r}, {dt*1000:.0f} ms)")
 wa.s.close(); wb2.s.close()
@@ -379,7 +383,9 @@ if os.environ.get("WST_TRIM"):  # wst compat --trim (80.01): a second SIGTERM = 
 for port, p in errs.items():
     err = p.stderr.read()
     ok("DNS own resolver" in err, f"server :{port} capability line names the own resolver")
-    if PRESET:
+    if PRESET and v2mode.V2:
+        v2mode.skip(f"server :{port} capability line names the resolver-thread reserve (v2 has no resolver threads)")
+    elif PRESET:
         ok("DNS share (reserve: 4 of 16 threads)" in err, f"server :{port} capability line names the reserve of the preset")
     ok("panicked" not in err, f"server :{port} stderr has no panic")
 print(f"dns_own: {fails} failures")
