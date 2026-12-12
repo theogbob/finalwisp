@@ -1,7 +1,8 @@
 //! Stream lifecycle, `SockSlot` table, `PendingConnect` slab, `CreditSlab`, and `(conn, sid)` map
 //! (v2 architecture spec §§2.3, 2.5, 4 hooks 1-2, 5 invariant 6).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use crate::core::blocks::BlockChain;
 use crate::io::{Slot, Target};
@@ -58,6 +59,8 @@ pub mod sflags {
     pub const OVER_CREDIT: u32 = 1 << 17;
     /// W4: exact 1:1 owner of one increment on `Conn::over_streams` while `pend` exceeds stream resume threshold.
     pub const PEND_HELD: u32 = 1 << 18;
+    /// Target socket has a locked `SO_RCVBUF` cap (slow-reader or local multiplexed TLS bulk) and must not be recycled.
+    pub const LOCAL_RX_CAP: u32 = 1 << 19;
 }
 
 pub const NO_BUCKET: u8 = u8::MAX;
@@ -156,7 +159,7 @@ impl Stream {
     pub const fn recycle_eligible(&self) -> bool {
         self.has_flag(sflags::IS_V4) && !self.has_flag(sflags::IS_UDP) && !self.has_flag(sflags::RDHUP)
             && !self.has_flag(sflags::HAD_ERROR) && self.has_flag(sflags::HAS_WRITTEN)
-            && !self.has_flag(sflags::WROTE_SINCE_READ) && self.close_reason == 0
+            && !self.has_flag(sflags::WROTE_SINCE_READ) && !self.has_flag(sflags::LOCAL_RX_CAP) && self.close_reason == 0
     }
 }
 
@@ -216,13 +219,14 @@ pub struct ProxyHs {
     /// Bytes of a split proxy reply already taken off the socket (never past the reply's end).
     pub held: Vec<u8>,
     pub name: Option<Box<str>>,
+    pub proxy_addrs: Arc<Vec<IpAddr>>,
     pub proxy_idx: u8,
     pub attempt_deadline_ms: u64,
 }
 
 impl ProxyHs {
-    pub fn new(name: Option<Box<str>>) -> Self {
-        Self { step: ProxyStep::TcpConnect, out: Vec::new(), wpos: 0, held: Vec::new(), name, proxy_idx: 0, attempt_deadline_ms: u64::MAX }
+    pub fn new(name: Option<Box<str>>, proxy_addrs: Arc<Vec<IpAddr>>) -> Self {
+        Self { step: ProxyStep::TcpConnect, out: Vec::new(), wpos: 0, held: Vec::new(), name, proxy_addrs, proxy_idx: 0, attempt_deadline_ms: u64::MAX }
     }
 }
 
@@ -237,10 +241,14 @@ pub struct PendingConnect {
     pub addr_next: u8,
     /// Reason of the last failed attempt or policy refusal (0 = none): the CLOSE once nothing is left to try.
     pub last_err: u8,
+    pub had_timeout: bool,
+    pub used_hint: bool,
     pub port: u16,
     /// DNS flight `(idx, gen)` still delivering addresses (`idx == NIL`: lookup over).
     pub flight: (u32, u32),
     pub deadline_ms: u64,
+    pub host_hash: Option<u64>,
+    pub dns_exp_ms: u64,
     pub proxy: Option<Box<ProxyHs>>,
 }
 
@@ -256,7 +264,8 @@ impl PendingConnect {
     pub fn resolving(stream_idx: u32, stream_gen: u32, port: u16, flight: (u32, u32)) -> Self {
         Self {
             stream_idx, stream_gen, addrs: [None; 8], addr_count: 0, addr_next: 0,
-            last_err: 0, port, flight, deadline_ms: u64::MAX, proxy: None,
+            last_err: 0, had_timeout: false, used_hint: false, port, flight,
+            deadline_ms: u64::MAX, host_hash: None, dns_exp_ms: u64::MAX, proxy: None,
         }
     }
 
@@ -602,8 +611,11 @@ impl CreditStream {
         let n = by_win.min(by_cap).min(u32::MAX as u64) as u32;
         let room = n as u64 * pkt;
         let step = Self::calc_step(win, wan);
-        if n >= 1 && room >= win / 8 && (since as u64 * pkt >= step || spent) {
+        if n >= 1 && ((room >= win / 8 && (spent || (since as u64).saturating_mul(pkt) >= step)) || (spent && backlog == 0)) {
             return Grant::Continue(n);
+        }
+        if spent && backlog == 0 && rest == 0 {
+            return Grant::Continue(1);
         }
         if spent && rest > 0 && self.probe == 0 && !self.blocked {
             return Grant::Probe;
@@ -836,5 +848,44 @@ mod tests {
         cs.starve_grow(&mut empty_pool);
         assert_eq!(cs.win, CREDIT_WINIT + 500);
         assert_eq!(cs.extra, 500);
+    }
+
+    #[test]
+    fn v201_p0_credit_mixed_packet_sizes_never_deadlock() {
+        // 1. Mixed-size repro: 1 MiB + 127x 256 B, empty backlog, low-latency LAN & WAN.
+        for wan in [false, true] {
+            let mut cs = CreditStream::new(128);
+            cs.on_data(1024 * 1024);
+            for _ in 0..127 { cs.on_data(256); }
+            let cap = (32 * 1024 * 1024 - 2 * 1024 * 1024) as u64; // 30 MiB
+            match cs.grant(0, 128, 128, cap, wan) {
+                Grant::Continue(n) => assert!(n >= 1, "spent mixed-size upload must grant >= 1 (wan={wan})"),
+                other => panic!("expected Grant::Continue for spent 1MiB+127x256B (wan={wan}), got {other:?}"),
+            }
+        }
+
+        // 2. Small --mem-budget (cap = 2 MiB) + 16 KiB after a 1 MiB packet.
+        let mut cs = CreditStream::new(128);
+        cs.on_data(1024 * 1024);
+        for _ in 0..127 { cs.on_data(16 * 1024); }
+        let small_cap = (2 * 1024 * 1024 - 128 * 1024) as u64; // 1.875 MiB -> by_cap = 1
+        assert_eq!(cs.grant(0, 128, 128, small_cap, false), Grant::Continue(1));
+
+        // 3. Capacity / backlog / rest>0 probe checks remain intact when spent.
+        assert_eq!(cs.grant(small_cap, 128, 128, small_cap, false), Grant::No, "full backlog must block grant");
+        // M1: slow target with non-zero backlog and room < win/8 holds batching until backlog drains or room >= win/8.
+        assert_eq!(cs.grant(4096, 128, 128, small_cap, false), Grant::No, "non-empty backlog below win/8 must not spam Continue(1)");
+        cs.pushed(1, 32); // rest = 32 > 0
+        assert_eq!(cs.grant(0, 128, 128, small_cap, false), Grant::Probe, "spent with unretired rest exceeding cap must probe");
+
+        // 4. T1: --mem-budget 32M --workers 4 (~784 KiB stream cap -> cap ~735 KiB < 1 MiB packet).
+        let mut cs_tiny = CreditStream::new(128);
+        cs_tiny.on_data(1024 * 1024);
+        for _ in 0..127 { cs_tiny.on_data(256); }
+        let tiny_cap = 735 * 1024u64;
+        assert_eq!(cs_tiny.grant(0, 128, 128, tiny_cap, false), Grant::Continue(1), "empty backlog & rest==0 must grant floor 1 even when pmax > cap");
+        assert_eq!(cs_tiny.grant(1024, 128, 128, tiny_cap, false), Grant::No, "non-empty backlog must still block when pmax > cap");
+        cs_tiny.pushed(1, 1);
+        assert_eq!(cs_tiny.grant(0, 128, 128, tiny_cap, false), Grant::Probe, "unretired rest > 0 must probe instead of floor-granting");
     }
 }

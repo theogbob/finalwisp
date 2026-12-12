@@ -44,9 +44,11 @@ sets `X-Forwarded-For` (or use `--proxy-protocol` behind a TCP load balancer).
 
 ### `tls-tx-zc` shows `off (mode=auto, slots=0/w)` at startup
 
-Auto TLS TX `MSG_ZEROCOPY` stays off quietly when `RLIMIT_MEMLOCK` is small (e.g. Linux's default `8 MiB` unprivileged
-limit), when the memory budget is tight, or off Linux. Everything still works normally over plain `send()`. To enable
-it on Linux, raise memlock (`LimitMEMLOCK=infinity` in systemd or `--ulimit memlock=-1` in Docker).
+Auto TLS TX `MSG_ZEROCOPY` stays off quietly when `RLIMIT_MEMLOCK` is below `16 MiB` (e.g. Linux's default `8 MiB`
+unprivileged limit), when the memory budget is tight, or off Linux. With a finite `RLIMIT_MEMLOCK >= 16 MiB`, auto mode
+scales per-worker zero-copy slots down to fit half the process memlock limit (shared per UID across processes on Linux).
+Everything still works normally over plain `send()`. To enable full zero-copy slots on Linux, raise memlock
+(`LimitMEMLOCK=infinity` in systemd or `--ulimit memlock=-1` in Docker).
 
 ### Streams fail with `0x48` (blocked)
 
@@ -62,7 +64,7 @@ finalwisp resolves full DNS names and ignores `search` domains in `/etc/resolv.c
 
 Hit `--max-streams-per-conn`, `--stream-rate-per-ip`, the per-connection concurrent DNS cap (32), usable file
 descriptor limit, upload stall timeout (5 s without progress under `MEM_HARD`), or cgroup `MEM_HARD` (90% of budget).
-Check `finalwisp_memory_level` and `finalwisp_refuse_*_total` in `/metrics` or `--metrics-interval`.
+Check `finalwisp_memory_level` and `finalwisp_refused_*_total` in `/metrics` or `--metrics-interval`.
 
 ### `426 Upgrade Required` on plain `https://` GET
 

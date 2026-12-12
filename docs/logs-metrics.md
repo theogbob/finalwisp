@@ -78,11 +78,11 @@ warns on non-loopback binds). No metric exposes client IPs, destination hostname
 
 Key metric families:
 - **Traffic & lifecycle:** `finalwisp_accepted_total`, `finalwisp_upgrades_total`, `finalwisp_connects_total`,
-  `finalwisp_udp_streams_total`, `finalwisp_up_bytes_total`, `finalwisp_down_bytes_total`,
+  `finalwisp_udp_streams_total`, `finalwisp_upload_bytes_total`, `finalwisp_download_bytes_total`,
   `finalwisp_splice_bytes_total`, `finalwisp_closes_total{reason="0x.."}`.
-- **TLS & zero-copy:** `finalwisp_tls_ok_total`, `finalwisp_tls_resumed_total`, `finalwisp_tls13_total`,
-  `finalwisp_tls_keyupdate_rx_total`, `finalwisp_tls_keyupdate_tx_total`, `finalwisp_zc_sends_total`,
-  `finalwisp_zc_copied_total`, `finalwisp_zc_enobufs_total`, `finalwisp_zc_orphans_total`.
-- **Admission & health gauges:** `finalwisp_connections`, `finalwisp_streams`, `finalwisp_fds`, `finalwisp_pooled_sockets`,
-  `finalwisp_blocks`, `finalwisp_memory_level` (`0`=normal, `1`=soft, `2`=hard), `finalwisp_memory_used_bytes`,
-  `finalwisp_refuse_*_total`, `finalwisp_policy_refusals_total`, `finalwisp_build_info{version="..."}`.
+- **TLS & zero-copy:** `finalwisp_tls_handshakes_total`, `finalwisp_tls_resumed_total`, `finalwisp_tls13_handshakes_total`,
+  `finalwisp_tls_keyupdates_received_total`, `finalwisp_tls_keyupdates_sent_total`, `finalwisp_tls_zc_sends_total`,
+  `finalwisp_tls_zc_copied_total`, `finalwisp_tls_zc_enobufs_total`, `finalwisp_tls_zc_orphans_total`.
+- **Admission & health gauges:** `finalwisp_conns`, `finalwisp_streams`, `finalwisp_fds`, `finalwisp_pooled_target_sockets`,
+  `finalwisp_pool_blocks`, `finalwisp_memory_level` (`0`=normal, `1`=soft, `2`=hard), `finalwisp_memory_used_bytes`,
+  `finalwisp_refused_*_total`, `finalwisp_refused_policy_total`, `finalwisp_build_info{version="..."}`.

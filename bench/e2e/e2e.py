@@ -425,7 +425,7 @@ def scrape(addr, tries=1):
             continue
         name, _, val = line.rpartition(" ")
         base = name.split("{")[0]
-        if base.endswith("_total") or base in ("finalwisp_connections", "finalwisp_streams"):
+        if base.endswith("_total") or base in ("finalwisp_conns", "finalwisp_connections", "finalwisp_streams"):
             try:
                 out[name] = float(val)
             except ValueError:
@@ -443,7 +443,7 @@ def gate_live(m):
 
 def quiet(m):
     """the server holds nothing for the run that just ended: no connection, no stream, no held CLOSE"""
-    return m.get("finalwisp_connections", 0) == 0 and m.get("finalwisp_streams", 0) == 0 and gate_live(m) == 0
+    return m.get("finalwisp_conns", m.get("finalwisp_connections", 0)) == 0 and m.get("finalwisp_streams", 0) == 0 and gate_live(m) == 0
 
 
 def stable_view(m):
@@ -473,7 +473,7 @@ def metrics_delta(addr, before, settle_s=4.0):
         return {"error": "metrics endpoint not readable", "settled": settled}
     d, bad = {}, []
     for k in set(after) | set(before):
-        if k in ("finalwisp_connections", "finalwisp_streams") or k.startswith("finalwisp_memory_level_seconds_total"):
+        if k in ("finalwisp_conns", "finalwisp_connections", "finalwisp_streams") or k.startswith("finalwisp_memory_level_seconds_total"):
             continue
         x = after.get(k, 0) - before.get(k, 0)
         if x < 0 or (k in GATE_NAMES and (k in before) != (k in after)):

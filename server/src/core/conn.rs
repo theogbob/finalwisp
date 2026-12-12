@@ -79,6 +79,8 @@ pub mod xflags {
     pub const BULK_INFLIGHT: u16 = 1 << 4;
     /// W2: reverse proxy / CDN detected via clean-PING RTT gap (ignore local-hop `tcpi_min_rtt`).
     pub const BEHIND_PROXY: u16 = 1 << 5;
+    /// Connection is tracked in `Worker::held_conns` for O(held) 250 ms pinggate expiry.
+    pub const IN_HELD_LIST: u16 = 1 << 6;
     /// Bits that divert WS data frames down the slow path.
     pub const SLOW_WS: u16 = WAIT_INFO | WSPROXY;
 }

@@ -48,7 +48,12 @@ def sink(ls):
 
 def frame(op, payload):
     n = len(payload)
-    h = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n))
+    if n < 126:
+        h = bytes([0x80 | op, 0x80 | n])
+    elif n < 65536:
+        h = bytes([0x80 | op, 0x80 | 126]) + struct.pack(">H", n)
+    else:
+        h = bytes([0x80 | op, 0x80 | 127]) + struct.pack(">Q", n)
     return h + b"\0\0\0\0" + payload
 
 
@@ -149,6 +154,95 @@ def run(case, sink_port):
     return sent, closed, pings, pongs_sent, state["wsclosed"], total
 
 
+def run_mixed(sink_port, port=PORT):
+    """P0 regression: warm up PONG on stream 1, then send 1 MiB + 327x 256 B + 64x 16 KiB on stream 2."""
+    s = socket.create_connection(("127.0.0.1", port))
+    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+              b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        buf += s.recv(4096)
+    buf = buf.split(b"\r\n\r\n", 1)[1]
+    s.setblocking(False)
+    out = bytearray()
+    seq2 = [b"\x01" * (1 << 20)] + [b"\x02" * 256] * 327 + [b"\x03" * 16384] * 64
+    warm_n = 200
+    warm_pkt = b"\x04" * 16384
+    credit, sent, closed, pings, pongs_sent = {}, {1: 0, 2: 0}, {}, 0, 0
+    state = {"init": False, "init_v": 0, "opened2": False, "wsclosed": False}
+
+    def send_some():
+        while credit.get(1, 0) > 0 and sent[1] < warm_n:
+            out.extend(wisp(2, 1, warm_pkt))
+            credit[1] -= 1
+            sent[1] += 1
+        if state["init"] and not state["opened2"] and pongs_sent >= 1:
+            state["opened2"] = True
+            out.extend(wisp(1, 2, b"\x01" + struct.pack("<H", sink_port) + b"127.0.0.1"))
+            credit[2] = state["init_v"]
+        while state["opened2"] and credit.get(2, 0) > 0 and sent[2] < len(seq2):
+            out.extend(wisp(2, 2, seq2[sent[2]]))
+            credit[2] -= 1
+            sent[2] += 1
+
+    def parse():
+        nonlocal buf, pings, pongs_sent
+        while len(buf) >= 2:
+            n, o = buf[1] & 0x7F, 2
+            if n == 126:
+                if len(buf) < 4: return
+                n, o = struct.unpack(">H", buf[2:4])[0], 4
+            elif n == 127:
+                if len(buf) < 10: return
+                n, o = struct.unpack(">Q", buf[2:10])[0], 10
+            if len(buf) < o + n: return
+            op, p, buf = buf[0] & 0x0F, buf[o:o + n], buf[o + n:]
+            if op == 9:
+                pings += 1
+                out.extend(frame(10, p))
+                pongs_sent += 1
+            elif op == 8:
+                state["wsclosed"] = True
+            elif op == 2 and len(p) >= 5:
+                ty, sid = p[0], struct.unpack("<I", p[1:5])[0]
+                if ty == 3:
+                    v = struct.unpack("<I", p[5:9])[0]
+                    if sid == 0 and not state["init"]:
+                        state["init"] = True
+                        state["init_v"] = v
+                        out.extend(wisp(1, 1, b"\x01" + struct.pack("<H", sink_port) + b"127.0.0.1"))
+                        credit[1] = v
+                    else:
+                        credit[sid] = v
+                elif ty == 4:
+                    closed[sid] = p[5] if len(p) > 5 else -1
+
+    parse()
+    end = time.time() + 15
+    while time.time() < end and not state["wsclosed"] and (sent[1] < warm_n or sent[2] < len(seq2) or out):
+        if state["init"]:
+            send_some()
+        r, w, _ = select.select([s], [s] if out else [], [], 0.05)
+        if r:
+            try:
+                d = s.recv(1 << 20)
+                if not d: break
+                buf += d
+                parse()
+            except BlockingIOError:
+                pass
+        if w and out:
+            try:
+                del out[:s.send(out)]
+            except BlockingIOError:
+                pass
+    time.sleep(0.5)
+    total = sum(got.get(p, 0) for p in list(got))
+    want = warm_n * 16384 + sum(len(x) for x in seq2)
+    s.close()
+    return sent, len(seq2), closed, pings, pongs_sent, state["wsclosed"], total, want
+
+
 ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 ls.bind(("127.0.0.1", 0)); ls.listen(16)
 threading.Thread(target=sink, args=(ls,), daemon=True).start()
@@ -169,9 +263,29 @@ try:
            f"{case}: sent {sent[1] + sent[2]}/{2 * N} packets, sink got {total}/{want} bytes, closes {closed}, ws closed {wsc}, pings {pings}, pongs {pongs}")
         if case == "pong":
             ok(pings > 0, f"{case}: the server pings after CONTINUE ({pings})")
+    got.clear()
+    msent, mwant_n, mclosed, mpings, mpongs, mwsc, mtotal, mwant_b = run_mixed(ls.getsockname()[1])
+    ok(msent == {1: 200, 2: mwant_n} and mtotal == mwant_b and not mclosed and not mwsc and mpongs > 0,
+       f"mixed: sent {msent}, want s2={mwant_n}, sink got {mtotal}/{mwant_b} bytes, closes {mclosed}, ws closed {mwsc}, pings {mpings}, pongs {mpongs}")
 finally:
     srv.terminate()
     err = srv.communicate(timeout=10)[1]
 ok("upload credit v2" in err, "the startup line names upload credit v2")
+# T1: --mem-budget 32M --workers 4 (~784 KiB per-stream cap < 1 MiB packet) must not deadlock on mixed sizes.
+srv32 = subprocess.Popen([BIN, "--port", str(PORT + 1), "--allow-loopback", "--mem-budget", "32M", "--workers", "4"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+try:
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", PORT + 1), 0.2).close(); break
+        except OSError:
+            time.sleep(0.05)
+    got.clear()
+    msent, mwant_n, mclosed, mpings, mpongs, mwsc, mtotal, mwant_b = run_mixed(ls.getsockname()[1], PORT + 1)
+    ok(msent == {1: 200, 2: mwant_n} and mtotal == mwant_b and not mclosed and not mwsc and mpongs > 0,
+       f"mixed-32M-4w: sent {msent}, want s2={mwant_n}, sink got {mtotal}/{mwant_b} bytes, closes {mclosed}, ws closed {mwsc}, pings {mpings}, pongs {mpongs}")
+finally:
+    srv32.terminate()
+    srv32.communicate(timeout=10)
 print("ALL PASS" if not fails else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

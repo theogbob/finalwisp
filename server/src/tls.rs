@@ -528,6 +528,9 @@ impl ZcTx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZcResolution { pub enabled: bool, pub worker_slots: usize, pub warn: Option<&'static str> }
 
+/// Minimum per-worker slot count for scaled finite-memlock `auto` `MSG_ZEROCOPY`.
+const ZC_AUTO_MIN_SLOTS: usize = 4;
+
 /// Pure startup gate for `MSG_ZEROCOPY` (`auto` silently disables whenever unsafe or tight; `on` warns).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_tls_tx_zc(
@@ -539,10 +542,16 @@ pub fn resolve_tls_tx_zc(
     if !engine_zc { return ZcResolution { warn: (mode == TlsTxZc::On).then_some("--tls-tx-zerocopy on ignored: requires Linux epoll engine"), ..off }; }
     if !so_zc_ok { return ZcResolution { warn: (mode == TlsTxZc::On).then_some("--tls-tx-zerocopy on ignored: kernel rejected SO_ZEROCOPY"), ..off }; }
     if worker_slots == 0 { return ZcResolution { warn: (mode == TlsTxZc::On).then_some("--tls-tx-zerocopy on ignored: memory budget per worker too small"), ..off }; }
-    let need = (workers.max(1) as u64).saturating_mul(worker_slots as u64).saturating_mul((slot_bytes as u64).saturating_add(65_536)).saturating_mul(2).max(16 * 1024 * 1024);
+    const MEMLOCK_FLOOR: u64 = 16 * 1024 * 1024;
+    let per_slot_all = (workers.max(1) as u64).saturating_mul((slot_bytes as u64).saturating_add(65_536)).saturating_mul(2);
+    let need = per_slot_all.saturating_mul(worker_slots as u64).max(MEMLOCK_FLOOR);
     if cap_ipc_lock || memlock_soft == u64::MAX || memlock_soft >= need {
         ZcResolution { enabled: true, worker_slots, warn: None }
-    } else if mode == TlsTxZc::Auto { off } else {
+    } else if mode == TlsTxZc::Auto {
+        if memlock_soft < MEMLOCK_FLOOR { return off; }
+        let scaled = (memlock_soft / per_slot_all).min(worker_slots as u64) as usize;
+        if scaled >= ZC_AUTO_MIN_SLOTS { ZcResolution { enabled: true, worker_slots: scaled, warn: None } } else { off }
+    } else {
         ZcResolution { enabled: true, worker_slots, warn: Some("--tls-tx-zerocopy on: RLIMIT_MEMLOCK is tight; may fall back via ENOBUFS (raise LimitMEMLOCK or --ulimit memlock=-1)") }
     }
 }
@@ -1200,7 +1209,17 @@ mod tests {
         // Unlimited memlock or raised 32 MiB (1w) or CAP_IPC_LOCK -> auto resolves ON cleanly!
         assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, u64::MAX, 4, 16, sb), ZcResolution { enabled: true, worker_slots: 16, warn: None });
         assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 32 << 20, 1, 16, sb), ZcResolution { enabled: true, worker_slots: 16, warn: None });
-        assert!(!resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 32 << 20, 4, 16, sb).enabled, "4 workers need ~42.5 MiB > 32 MiB");
+        // Scaled finite memlock (>= 16 MiB floor, >= 4 slots/worker, 2x safety margin):
+        // 4w @ 32 MiB -> floor(32 MiB / (2 * 4 * 324 KiB)) = 12 slots/worker; 4w @ 16 MiB -> 6 slots/worker.
+        assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 32 << 20, 4, 16, sb), ZcResolution { enabled: true, worker_slots: 12, warn: None });
+        assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 16 << 20, 4, 16, sb), ZcResolution { enabled: true, worker_slots: 6, warn: None });
+        // 64w @ 256 MiB -> 6 slots/worker; 64w @ 64 MiB -> 1 < 4 -> stays OFF.
+        assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 256 << 20, 64, 16, sb), ZcResolution { enabled: true, worker_slots: 6, warn: None });
+        assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 64 << 20, 64, 16, sb), ZcResolution { enabled: false, worker_slots: 0, warn: None });
+        // 8 MiB memlock stays strictly OFF even when scaling alone would yield >= 4 slots
+        // (2w @ 8 MiB -> floor(8 MiB / (2 * 2 * 324 KiB)) = 6 >= 4, blocked by the 16 MiB floor).
+        assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 8 << 20, 2, 16, sb), ZcResolution { enabled: false, worker_slots: 0, warn: None });
+        assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, false, 8 << 20, 4, 16, sb), ZcResolution { enabled: false, worker_slots: 0, warn: None });
         assert_eq!(resolve_tls_tx_zc(TlsTxZc::Auto, true, true, true, 8 << 20, 4, 16, sb), ZcResolution { enabled: true, worker_slots: 16, warn: None });
 
         #[cfg(target_os = "linux")]

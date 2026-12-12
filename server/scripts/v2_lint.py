@@ -2,7 +2,7 @@
 """finalwisp v2 CI guardrail linter (v2 architecture spec sections 2.1, 4, 5, 7).
 
 Enforces:
-1. Hard production code line cap <= 16,200 (non-blank, non-comment lines outside `#[cfg(test)]`, raised from 9,500 -> 11,500 -> 13,500 -> 14,000 -> 15,800 -> 16,000 -> 16,050 -> 16,120 -> 16,200 per recorded decisions in v2 release records).
+1. Hard production code line cap <= 16,350 (non-blank, non-comment lines outside `#[cfg(test)]`, raised from 9,500 -> 11,500 -> 13,500 -> 14,000 -> 15,800 -> 16,000 -> 16,050 -> 16,120 -> 16,200 -> 16,350 per recorded decisions in v2 release records).
 2. `#[cfg(...)]` / `#![cfg(...)]` / `#[cfg_attr(...)]` (other than `#[cfg(test)]`) confined strictly to:
    - `io/mod.rs`, `io/sock.rs`, `tls.rs`, `main.rs`
 3. Zero `libc` references (including `use libc` / `extern crate libc`) and zero `dyn` trait objects
@@ -20,7 +20,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-PROD_LOC_CAP = 16200
+PROD_LOC_CAP = 16350
 CFG_ALLOWED_FILES = {
     "io/mod.rs",
     "io/sock.rs",

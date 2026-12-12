@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(
             arena.as_mut_slice().as_ptr() as usize % SCRATCH_ALIGN,
             0,
-            "Linux ScratchArena must be 2 MiB aligned for THP"
+            "Linux ScratchArena must be 2 MiB aligned"
         );
         arena.as_mut_slice()[0] = 0x42;
         arena.as_mut_slice()[SCRATCH_ALIGN - 1] = 0x24;
@@ -3667,17 +3667,17 @@ mod m3_tests {
         assert_eq!(queries.load(Ordering::Relaxed), 2);
         // 3 hits after 80% TTL (1600 ms) must NOT trigger SWR (hits < 4).
         for _ in 0..3 {
-            let Lookup::Done(a) = res.lookup("hot.test", (2, 1), 1700, &mut eng, &mut tw) else { panic!("expected cache hit") };
+            let Lookup::Done(a, _) = res.lookup("hot.test", (2, 1), 1700, &mut eng, &mut tw) else { panic!("expected cache hit") };
             assert_eq!(a.ip[0], Some("127.0.0.2".parse().unwrap()));
             assert_eq!(res.live_flights(), 0);
         }
         // 4th hit at >= 80% TTL serves cached 127.0.0.2 immediately AND starts 1 deduplicated background refresh.
-        let Lookup::Done(a) = res.lookup("hot.test", (3, 1), 1700, &mut eng, &mut tw) else { panic!("expected immediate SWR hit") };
+        let Lookup::Done(a, _) = res.lookup("hot.test", (3, 1), 1700, &mut eng, &mut tw) else { panic!("expected immediate SWR hit") };
         assert_eq!(a.ip[0], Some("127.0.0.2".parse().unwrap()));
         assert_eq!(res.live_flights(), 1, "SWR must launch one background flight");
         // Additional hits while refresh is live must stay deduplicated (still 1 flight, immediate cached hit).
         for _ in 0..4 {
-            let Lookup::Done(a) = res.lookup("hot.test", (4, 1), 1710, &mut eng, &mut tw) else { panic!("expected cached hit") };
+            let Lookup::Done(a, _) = res.lookup("hot.test", (4, 1), 1710, &mut eng, &mut tw) else { panic!("expected cached hit") };
             assert_eq!(a.ip[0], Some("127.0.0.2".parse().unwrap()));
             assert_eq!(res.live_flights(), 1);
         }
@@ -3687,7 +3687,7 @@ mod m3_tests {
             for e in evs.drain(..) { res.on_ready(e.slot, 1720, &mut eng, &mut tw); }
         }
         assert_eq!(queries.load(Ordering::Relaxed), 4, "exactly one background refresh (A+AAAA)");
-        let Lookup::Done(a) = res.lookup("hot.test", (5, 1), 1730, &mut eng, &mut tw) else { panic!("expected refreshed cache hit") };
+        let Lookup::Done(a, _) = res.lookup("hot.test", (5, 1), 1730, &mut eng, &mut tw) else { panic!("expected refreshed cache hit") };
         assert_eq!(a.ip[0], Some("127.0.0.3".parse().unwrap()), "cache must reflect refreshed IP");
         res.shutdown(&mut eng);
         th.join().unwrap();

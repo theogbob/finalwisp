@@ -68,7 +68,7 @@ impl Addrs {
 }
 
 pub enum Lookup {
-    Done(Addrs),
+    Done(Addrs, u64),
     Fail(u8),
     /// Joined flight `(idx, gen)`: addresses arrive as `DnsEvent`s.
     Wait((u32, u32)),
@@ -81,6 +81,7 @@ pub struct DnsEvent {
     pub sg: u32,
     pub flight: (u32, u32),
     pub addrs: Addrs,
+    pub exp_ms: u64,
     pub end: bool,
 }
 
@@ -289,24 +290,21 @@ impl Resolver {
         let Some(qname) = encode_name(host) else { return Lookup::Fail(CLOSE_INVALID) };
         let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         if let Some(a) = self.conf.hosts.get(&name) {
-            return Lookup::Done(*a);
+            return Lookup::Done(*a, now.saturating_add(TTL_MAX_MS));
         }
         if let Some(e) = self.cache.get_mut(name.as_str()) {
             if now < e.exp {
-                let r = e.addrs;
+                let (r, exp) = (e.addrs, e.exp);
                 if r.is_some() {
                     e.hits = e.hits.saturating_add(1);
                     let want_swr = e.hits >= SWR_MIN_HITS && now >= e.swr_at && self.by_name.len() < MAX_FLIGHTS / 2;
-                    if want_swr {
-                        let exp = e.exp;
-                        if self.start_flight(name.as_str(), qname, None, now, eng, tw).is_some() {
-                            if let Some(e2) = self.cache.get_mut(name.as_str()) { e2.swr_at = exp; }
-                        }
+                    if want_swr && self.start_flight(name.as_str(), qname, None, now, eng, tw).is_some() {
+                        if let Some(e2) = self.cache.get_mut(name.as_str()) { e2.swr_at = exp; }
                     }
                 } else {
                     self.stats[1] += 1;
                 }
-                return r.map_or(Lookup::Fail(CLOSE_UNREACH), Lookup::Done);
+                return r.map_or(Lookup::Fail(CLOSE_UNREACH), |a| Lookup::Done(a, exp));
             }
         }
         if let Some(&fi) = self.by_name.get(name.as_str()) {
@@ -320,7 +318,8 @@ impl Resolver {
             let a = Addrs::interleave(&f.fam[0].ips, n0, &f.fam[1].ips, n1);
             let id = (fi, f.gen);
             if a.n > 0 {
-                self.events.push(DnsEvent { si: waiter.0, sg: waiter.1, flight: id, addrs: a, end: false });
+                let exp_ms = now.saturating_add(f.fam[0].ttl_ms.min(f.fam[1].ttl_ms).max(1000));
+                self.events.push(DnsEvent { si: waiter.0, sg: waiter.1, flight: id, addrs: a, exp_ms, end: false });
             }
             return Lookup::Wait(id);
         }
@@ -700,8 +699,9 @@ impl Resolver {
         let end = aaaa != Res::Pending && a != Res::Pending;
         if out.n > 0 || end {
             let id = (fi as u32, f.gen);
+            let exp_ms = now.saturating_add(f.fam[0].ttl_ms.min(f.fam[1].ttl_ms).max(1000));
             for &(si, sg) in &f.waiters {
-                self.events.push(DnsEvent { si, sg, flight: id, addrs: out, end });
+                self.events.push(DnsEvent { si, sg, flight: id, addrs: out, exp_ms, end });
             }
         }
         if end { return self.finish(fi, true, now, eng, tw); }
@@ -741,7 +741,7 @@ impl Resolver {
             let ttl = f.fam[0].ttl_ms.min(f.fam[1].ttl_ms).max(1000);
             Some(CacheEntry { exp: now + ttl, swr_at: now + ttl * 4 / 5, addrs: Some(a), hits: 0 })
         };
-        self.stats[2] += (done && entry.is_none_or(|e| e.addrs.is_none())) as u64;
+        self.stats[2] += (done && !r.contains(&Res::Addrs)) as u64;
         if let Some(e) = entry {
             self.cache_put(name, e, now);
         }
@@ -1091,7 +1091,7 @@ mod tests {
         let mut eng = crate::io::test_engine::TestEngine::new().unwrap();
         let mut tw = TimerWheel::new();
         assert!(matches!(res.lookup("example.com..", (1, 1), 0, &mut eng, &mut tw), Lookup::Fail(CLOSE_INVALID)));
-        assert!(matches!(res.lookup("foo.local.", (1, 1), 0, &mut eng, &mut tw), Lookup::Done(_)));
+        assert!(matches!(res.lookup("foo.local.", (1, 1), 0, &mut eng, &mut tw), Lookup::Done(..)));
         res.shutdown(&mut eng);
     }
 
@@ -1130,7 +1130,7 @@ mod tests {
         assert_eq!(res.stats[2], 0, "positive partial-NXDOMAIN must not count as failed lookup");
 
         match res.lookup("split-nx.test", (8, 1), 200, &mut eng, &mut tw) {
-            Lookup::Done(a) => assert_eq!(a.iter().collect::<Vec<_>>(), vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]),
+            Lookup::Done(a, _) => assert_eq!(a.iter().collect::<Vec<_>>(), vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]),
             _ => panic!("split-nx.test must be positively cached, not negatively cached"),
         }
 
@@ -1207,7 +1207,7 @@ mod tests {
         assert_eq!(res.live_flights(), 0);
         let delivered: Vec<IpAddr> = res.events.drain(..).flat_map(|e| e.addrs.iter().collect::<Vec<_>>()).collect();
         assert_eq!(delivered, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))]);
-        assert!(matches!(res.lookup("rotate.test", (2, 1), 130, &mut eng, &mut tw), Lookup::Done(_)));
+        assert!(matches!(res.lookup("rotate.test", (2, 1), 130, &mut eng, &mut tw), Lookup::Done(..)));
 
         // Exhausting all 3 tries with SERVFAIL fails cleanly without caching.
         assert!(matches!(res.lookup("allfail.test", (3, 1), 200, &mut eng, &mut tw), Lookup::Wait(_)));
@@ -1356,5 +1356,55 @@ mod tests {
             crate::io::epoll::EpollEngine::new(sock::PipeBudget::with_max(2)).unwrap(),
             true,
         );
+    }
+
+    #[test]
+    fn v201_p1e_dns_fail_counts_only_no_usable_addrs() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let ns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        ns.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let conf = ResolverConf::parse("options attempts:1\n", "", &[ns.local_addr().unwrap()], false);
+        assert_eq!(conf.tries, 1);
+        let mut res = Resolver::new(conf, Arc::new(FdGate::new(32, false)));
+        let mut eng = crate::io::test_engine::TestEngine::new().unwrap();
+        let mut tw = TimerWheel::new();
+        let mut evs = Vec::new();
+
+        // 1. A succeeds (192.0.2.91), AAAA fails (SERVFAIL): delivers A, uncached, DNS_FAIL stays 0.
+        assert!(matches!(res.lookup("partial-fail.test", (1, 1), 100, &mut eng, &mut tw), Lookup::Wait(_)));
+        let (q1, p1, t1) = recv_query(&ns);
+        let (q2, p2, t2) = recv_query(&ns);
+        let ((qa, pa), (qaaaa, paaaa)) = if t1 == 1 { ((q1, p1), (q2, p2)) } else { ((q2, p2), (q1, p1)) };
+        assert_eq!(t1 + t2, 29);
+        let a_ans = rr(&[0xc0, 0x0c], 1, 30, &[192, 0, 2, 91]);
+        ns.send_to(&reply(&qa, 0, false, &a_ans, 1), pa).unwrap();
+        ns.send_to(&reply(&qaaaa, 2, false, &[], 0), paaaa).unwrap();
+        eng.poll(Some(Duration::from_millis(50)), &mut evs).unwrap();
+        for e in evs.drain(..) { res.on_ready(e.slot, 110, &mut eng, &mut tw); }
+        assert_eq!(res.live_flights(), 0);
+        let got: Vec<IpAddr> = res.events.drain(..).flat_map(|e| e.addrs.iter().collect::<Vec<_>>()).collect();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 91))]);
+        assert_eq!(res.stats[2], 0, "A success + AAAA SERVFAIL must NOT increment DNS_FAIL");
+        assert!(!res.cache.contains_key("partial-fail.test"), "partial failure remains uncached");
+
+        // 2. Both families fail (SERVFAIL): DNS_FAIL increments by 1.
+        assert!(matches!(res.lookup("both-fail.test", (2, 1), 200, &mut eng, &mut tw), Lookup::Wait(_)));
+        for _ in 0..2 {
+            let (q, p, _) = recv_query(&ns);
+            ns.send_to(&reply(&q, 2, false, &[], 0), p).unwrap();
+        }
+        eng.poll(Some(Duration::from_millis(50)), &mut evs).unwrap();
+        for e in evs.drain(..) { res.on_ready(e.slot, 210, &mut eng, &mut tw); }
+        assert_eq!(res.live_flights(), 0);
+        assert_eq!(res.stats[2], 1, "both families failing must increment DNS_FAIL by 1");
+
+        // 3. Cancelled flight before any answer: DNS_FAIL does NOT increment.
+        let Lookup::Wait(flight) = res.lookup("cancel.test", (3, 1), 300, &mut eng, &mut tw) else { panic!("expected Wait") };
+        res.leave(flight, (3, 1), 305, &mut eng, &mut tw);
+        assert_eq!(res.live_flights(), 0);
+        assert_eq!(res.stats[2], 1, "cancelled flight must not increment DNS_FAIL");
+        res.shutdown(&mut eng);
     }
 }

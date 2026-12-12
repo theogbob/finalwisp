@@ -14,7 +14,7 @@ use super::{Family, Pipe};
 pub const PIPE_SLOTS: usize = 128;
 pub const PIPE_IDLE_CACHE_MAX: usize = 2;
 pub const PRIV_PIPE_CAP: usize = 4096;
-pub const SCRATCH_ALIGN: usize = 2 * 1024 * 1024; // 2 MiB THP alignment
+pub const SCRATCH_ALIGN: usize = 2 * 1024 * 1024; // 2 MiB alignment
 pub const SCRATCH_LEN: usize = 2 * 1024 * 1024;
 
 /// Target splice pipe byte capacity derived from host `_SC_PAGESIZE` (128 slots capped at `pipe-max-size`).
@@ -769,7 +769,7 @@ pub fn recv_zc_errqueue(fd: RawFd, mut on_range: impl FnMut(u32, u32, bool)) -> 
     #[cfg(not(target_os = "linux"))] { let _ = (fd, &mut on_range); false }
 }
 
-/// 2 MiB-aligned worker read scratch arena backed by THP on Linux (`MADV_HUGEPAGE`).
+/// 2 MiB-aligned worker read scratch arena (lazy physical backing on Linux via `MADV_NOHUGEPAGE`).
 #[repr(C)]
 pub struct ScratchArena {
     ptr: *mut u8,
@@ -791,11 +791,9 @@ impl ScratchArena {
             if prefix > 0 { unsafe { libc::munmap(raw, prefix) }; }
             if suffix > 0 { unsafe { libc::munmap((aligned + SCRATCH_LEN) as *mut libc::c_void, suffix) }; }
             let ptr = aligned as *mut u8;
-            unsafe {
-                libc::madvise(ptr as *mut libc::c_void, SCRATCH_LEN, libc::MADV_HUGEPAGE);
-                let mut off = 0;
-                while off < SCRATCH_LEN { std::ptr::write_volatile(ptr.add(off), 0); off += 4096; }
-            }
+            // Defer physical page faults so idle/light workers do not eagerly commit 2 MiB each
+            // (and block silent 2 MiB THP fault-in on the first 4 KiB touch on thp=always hosts).
+            unsafe { libc::madvise(ptr as *mut libc::c_void, SCRATCH_LEN, libc::MADV_NOHUGEPAGE); }
             Ok(Self { ptr, len: SCRATCH_LEN })
         }
         #[cfg(not(target_os = "linux"))]
@@ -1511,6 +1509,7 @@ pub struct TcpInfo {
     pub snd_cwnd: u32,
     pub notsent_bytes: u32,
     pub min_rtt_us: u32,
+    pub bytes_acked: u64,
     pub delivery_rate: u64,
     pub delivered: u32,
     pub snd_wnd: u32,
@@ -1541,6 +1540,7 @@ pub fn tcp_info(fd: RawFd) -> Option<TcpInfo> {
             snd_cwnd: u32_at(80),
             notsent_bytes: if n >= 148 { u32_at(144) } else { 0 },
             min_rtt_us: if raw_min == u32::MAX { 0 } else { raw_min },
+            bytes_acked: if n >= 128 { u64::from_ne_bytes(b[120..128].try_into().unwrap()) } else { 0 },
             delivery_rate: if n >= 168 { u64::from_ne_bytes(b[160..168].try_into().unwrap()) } else { 0 },
             delivered: if n >= 196 { u32_at(192) } else { 0 },
             snd_wnd: if n >= 232 { u32_at(228) } else { 0 },
@@ -2356,5 +2356,48 @@ mod unmask_tests {
         close_raw_fd(lfd);
         let _ = std::fs::remove_file(&path);
         assert!(saw_eagain, "expected EAGAIN once AF_UNIX backlog=1 filled");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t2_tcp_info_decodes_bytes_acked_on_loopback() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut cli = TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = l.accept().unwrap();
+        let b0 = tcp_info(srv.as_raw_fd()).unwrap().bytes_acked;
+        let payload = vec![0x5au8; 32 * 1024];
+        srv.write_all(&payload).unwrap();
+        let mut got = vec![0u8; payload.len()];
+        cli.read_exact(&mut got).unwrap();
+        // Wait briefly for loopback ACK processing if needed.
+        let mut b1 = tcp_info(srv.as_raw_fd()).unwrap().bytes_acked;
+        for _ in 0..20 {
+            if b1.wrapping_sub(b0) >= payload.len() as u64 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            b1 = tcp_info(srv.as_raw_fd()).unwrap().bytes_acked;
+        }
+        assert!(b1.wrapping_sub(b0) >= payload.len() as u64, "bytes_acked delta={} < {}", b1.wrapping_sub(b0), payload.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t3_scratch_arena_lazy_resident_pages() {
+        let mut arena = ScratchArena::new().unwrap();
+        let pg = (page_size() as usize).max(4096);
+        let npages = SCRATCH_LEN / pg;
+        let mut vec = vec![0u8; npages];
+        let rc = unsafe { libc::mincore(arena.as_slice().as_ptr() as *mut libc::c_void, SCRATCH_LEN, vec.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore failed");
+        let res_before = vec.iter().filter(|&&b| (b & 1) != 0).count();
+        assert_eq!(res_before, 0, "fresh ScratchArena must fault 0 physical pages");
+        arena.as_mut_slice()[160] = 0x5a;
+        vec.fill(0);
+        let rc2 = unsafe { libc::mincore(arena.as_slice().as_ptr() as *mut libc::c_void, SCRATCH_LEN, vec.as_mut_ptr()) };
+        assert_eq!(rc2, 0, "mincore after touch failed");
+        let res_after = vec.iter().filter(|&&b| (b & 1) != 0).count();
+        assert!((1..=2).contains(&res_after), "single small touch must fault 1 page (not 2 MiB THP), got {res_after}");
     }
 }

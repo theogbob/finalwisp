@@ -131,7 +131,7 @@ const FAMS: &[Fam] = &[
     ("tls_keyupdates_sent_total", "ku_tx", "server TLS 1.3 KeyUpdates sent", true, Src::W(s::KU_TX)),
     ("tls_close_notify_received_total", "notify_rx", "close_notify alerts received", true, Src::W(s::NOTIFY_RX)),
     ("tls_zc_sends_total", "zc_sends", "TLS TX batches sent via MSG_ZEROCOPY", true, Src::W(s::ZC_SENDS)),
-    ("tls_zc_copied_total", "zc_copied", "MSG_ZEROCOPY completions copied by kernel (triggers conn auto-disable)", true, Src::W(s::ZC_COPIED)),
+    ("tls_zc_copied_total", "zc_copied", "MSG_ZEROCOPY sends copied by kernel (triggers conn auto-disable)", true, Src::W(s::ZC_COPIED)),
     ("tls_zc_enobufs_total", "zc_enobufs", "MSG_ZEROCOPY ENOBUFS/ENOMEM fallbacks to plain send", true, Src::W(s::ZC_ENOBUFS)),
     ("tls_zc_orphans_total", "zc_orphans", "in-flight MSG_ZEROCOPY buffers unmapped on abrupt close", true, Src::W(s::ZC_ORPHANS)),
     ("keyupdate_closes_total", "keyupdate_closes", "connections closed by TLS 1.3 KeyUpdate burst cap", true, Src::F(|_| crate::tls::KEYUPDATE_CLOSES.load(Relaxed))),

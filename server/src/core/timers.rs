@@ -4,44 +4,24 @@
 //! cancelled timers never accumulate as zombies (used by M3 DNS flights).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TimerKind {
-    DnsFlight,
-}
+pub enum TimerKind { DnsFlight, DownPace }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TimerEntry {
-    pub kind: TimerKind,
-    pub idx: u32,
-    pub gen: u32,
-}
+pub struct TimerEntry { pub kind: TimerKind, pub idx: u32, pub gen: u32 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TimerHandle {
-    pub idx: u32,
-    pub gen: u32,
-}
+pub struct TimerHandle { pub idx: u32, pub gen: u32 }
+impl Default for TimerHandle { fn default() -> Self { NIL_TIMER } }
 
 pub const NIL_TIMER: TimerHandle = TimerHandle { idx: u32::MAX, gen: 0 };
-
 const HEAP_NONE: u32 = u32::MAX;
 
-struct TimerSlot {
-    deadline_ms: u64,
-    entry: TimerEntry,
-    heap_pos: u32,
-    gen: u32,
-}
+struct TimerSlot { deadline_ms: u64, entry: TimerEntry, heap_pos: u32, gen: u32 }
 
-pub struct TimerWheel {
-    slots: Vec<TimerSlot>,
-    free: Vec<u32>,
-    heap: Vec<u32>,
-}
+pub struct TimerWheel { slots: Vec<TimerSlot>, free: Vec<u32>, heap: Vec<u32> }
 
 impl TimerWheel {
-    pub fn new() -> Self {
-        Self { slots: Vec::new(), free: Vec::new(), heap: Vec::new() }
-    }
+    pub fn new() -> Self { Self { slots: Vec::new(), free: Vec::new(), heap: Vec::new() } }
 
     #[inline]
     fn key_at(&self, slot_idx: u32) -> (u64, TimerEntry) {
@@ -51,14 +31,11 @@ impl TimerWheel {
 
     #[inline]
     fn sift_up(&mut self, mut pos: usize) {
-        let idx = self.heap[pos];
-        let key = self.key_at(idx);
+        let (idx, key) = (self.heap[pos], self.key_at(self.heap[pos]));
         while pos > 0 {
             let parent = (pos - 1) >> 1;
             let pidx = self.heap[parent];
-            if key >= self.key_at(pidx) {
-                break;
-            }
+            if key >= self.key_at(pidx) { break; }
             self.heap[pos] = pidx;
             self.slots[pidx as usize].heap_pos = pos as u32;
             pos = parent;
@@ -69,23 +46,14 @@ impl TimerWheel {
 
     #[inline]
     fn sift_down(&mut self, mut pos: usize) {
-        let n = self.heap.len();
-        let idx = self.heap[pos];
-        let key = self.key_at(idx);
+        let (n, idx, key) = (self.heap.len(), self.heap[pos], self.key_at(self.heap[pos]));
         loop {
             let left = (pos << 1) + 1;
-            if left >= n {
-                break;
-            }
+            if left >= n { break; }
             let right = left + 1;
-            let mut best = left;
-            if right < n && self.key_at(self.heap[right]) < self.key_at(self.heap[left]) {
-                best = right;
-            }
+            let best = if right < n && self.key_at(self.heap[right]) < self.key_at(self.heap[left]) { right } else { left };
             let bidx = self.heap[best];
-            if key <= self.key_at(bidx) {
-                break;
-            }
+            if key <= self.key_at(bidx) { break; }
             self.heap[pos] = bidx;
             self.slots[bidx as usize].heap_pos = pos as u32;
             pos = best;
@@ -114,8 +82,8 @@ impl TimerWheel {
 
     fn remove_at(&mut self, pos: usize) -> TimerEntry {
         let idx = self.heap[pos];
-        let entry = self.slots[idx as usize].entry;
         let slot = &mut self.slots[idx as usize];
+        let entry = slot.entry;
         slot.heap_pos = HEAP_NONE;
         slot.gen = slot.gen.wrapping_add(1).max(1);
         self.free.push(idx);
@@ -132,14 +100,10 @@ impl TimerWheel {
 
     #[inline]
     pub fn cancel(&mut self, handle: TimerHandle) -> bool {
-        if handle == NIL_TIMER {
-            return false;
-        }
+        if handle == NIL_TIMER { return false; }
         let Some(slot) = self.slots.get(handle.idx as usize) else { return false };
         let pos = slot.heap_pos;
-        if pos == HEAP_NONE || slot.gen != handle.gen {
-            return false;
-        }
+        if pos == HEAP_NONE || slot.gen != handle.gen { return false; }
         self.remove_at(pos as usize);
         true
     }
@@ -148,9 +112,7 @@ impl TimerWheel {
 
     pub fn drain_expired(&mut self, now_ms: u64, out: &mut Vec<TimerEntry>) {
         while let Some(&idx) = self.heap.first() {
-            if self.slots[idx as usize].deadline_ms > now_ms {
-                break;
-            }
+            if self.slots[idx as usize].deadline_ms > now_ms { break; }
             out.push(self.remove_at(0));
         }
     }

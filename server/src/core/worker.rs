@@ -3,7 +3,9 @@
 //!
 //! Invariant: zero `libc::`, zero `#[cfg]` (other than `cfg(test)`), zero `dyn`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::io::RawFd;
@@ -25,7 +27,7 @@ use crate::core::stream::{
     plan_dial, sflags, CreditStream, DialPlan, Grant, Park, PendingConnect, ProxyHs, ProxyStep,
     SockOwner, SockSlot, Stream, StreamState, StreamTable, CREDIT_WINIT, NIL, NO_BUCKET,
 };
-use crate::core::timers::{TimerEntry, TimerKind, TimerWheel};
+use crate::core::timers::{TimerEntry, TimerHandle, TimerKind, TimerWheel, NIL_TIMER};
 use crate::io::sock::{self, ReadOutcome, ScratchArena, SCRATCH_LEN};
 use crate::io::{Dir, Engine, EngineWake, Ev, Family, Kind, Pipe, Ready, Release, Released, Slot, SlotKind, Target};
 use crate::limits::{Limits, PinnedSlot, PreparedLimits, CLOCK_BASE_NS, UNIX_PEER};
@@ -65,6 +67,14 @@ const BBR_MIN_RTT_US: u32 = 5_000;
 const PROBE_MIN_DRAIN: u32 = 4 * 1024;
 const MIN_DRAIN_OVER: u32 = 40 * 1024;
 const MIN_DRAIN_INCRED: u32 = 20 * 1024;
+// ACK-aware download admission (`SIOCOUTQ` + `tcpi_bytes_acked`, multiplexed direct `wss://`).
+const DP_SLOW_RATE: u64 = 850_000;
+const DP_OUTQ_MIN: u32 = 32 * 1024;
+const DP_WIN_MIN_MS: u64 = 60;
+const DP_PROBE_INTERVAL_MS: u64 = 2_000;
+const DP_MUX_GRACE_MS: u64 = 1_000;
+const DP_BLOCKED: u8 = 1 << 0;
+const DP_PROBING: u8 = 1 << 1;
 /// Pauses take effect between client reads, so a read already in hand may carry a connection or
 /// worker past its `pend` cap by up to one read before the hard `0x49` close applies.
 const PAUSE_SLACK: usize = READ_CAP;
@@ -90,6 +100,8 @@ const ONCE_NOW: u8 = 4;
 const ONCE_LISTENER: u8 = 8;
 const SWEEP_INTERVAL_MS: u64 = 50;
 const SWEEP_SCAN_CAP: usize = 4096;
+const ADDR_HINT_CAP: usize = 64;
+const ADDR_HINT_TTL_MS: u64 = 10_000;
 /// Lean `pinggate` caps: held CLOSEs per connection / per worker before CLOSEs go out unheld.
 const GATE_PER_CONN: u16 = 64;
 const GATE_PER_WORKER: usize = 1024;
@@ -160,6 +172,27 @@ struct PassConn {
     c2b_pipe: Option<(Pipe, u32)>, b2c_pipe: Option<(Pipe, u32)>, flags: u8,
 }
 
+type HintKey = (u32, u32, u64, u16);
+
+#[derive(Default)]
+struct AddrHintCache(Vec<(HintKey, IpAddr, u64)>);
+
+impl AddrHintCache {
+    fn get(&mut self, key: HintKey, now_ms: u64) -> Option<IpAddr> {
+        let e = self.0.remove(self.0.iter().position(|x| x.0 == key)?);
+        if now_ms < e.2 { self.0.push(e); Some(e.1) } else { None }
+    }
+    fn put(&mut self, key: HintKey, ip: IpAddr, exp_ms: u64, now_ms: u64) {
+        if exp_ms <= now_ms { return; }
+        self.evict(key);
+        if self.0.len() >= ADDR_HINT_CAP { self.0.remove(self.0.iter().position(|e| now_ms >= e.2).unwrap_or(0)); }
+        self.0.push((key, ip, exp_ms));
+    }
+    fn evict(&mut self, key: HintKey) {
+        if let Some(i) = self.0.iter().position(|e| e.0 == key) { self.0.remove(i); }
+    }
+}
+
 /// Cold per-connection WAN RTT/proxy state allocated lazily in `Worker::conn_wan` (0 B idle).
 #[derive(Clone, Copy, Debug, Default)]
 struct ConnWan {
@@ -175,6 +208,77 @@ struct ConnWan {
     client_rate: u64,
     client_rate_ms: u64,
     client_rate_set_ms: u64,
+    /// ACK-aware download admission state (`SIOCOUTQ` + `tcpi_bytes_acked`; 0 B per idle conn).
+    dp_acked_base: u64, dp_win_ms: u64, dp_probe_ms: u64, dp_mux_ms: u64, dp_stall_ms: u64,
+    dp_rate: u32, dp_rtt_us: u32, dp_last_outq: u32,
+    dp_timer: TimerHandle, dp_backoff_ms: u16, dp_slow_hits: u8, dp_fast_shift: u8, dp_flags: u8,
+}
+
+#[inline]
+fn down_pace_win_ms(rtt_us: u32) -> u64 { DP_WIN_MIN_MS.max(((rtt_us as u64).div_ceil(1000)).saturating_mul(2)).min(2_000) }
+
+#[inline]
+fn down_pace_eff_win_ms(w: &ConnWan) -> u64 {
+    let base = down_pace_win_ms(w.dp_rtt_us);
+    if w.dp_slow_hits == 0 { (base << w.dp_fast_shift.min(4)).min(2_000) } else { base }
+}
+
+#[inline]
+const fn should_cap_local_tls_rx(min_rtt_us: u32, meminfo: [u32; 6]) -> bool {
+    min_rtt_us >= 1 && min_rtt_us <= 250 && meminfo[0] <= 384 * 1024 && meminfo[1] <= 384 * 1024
+}
+
+#[inline]
+fn down_pace_budget_bytes(rate_bps: u32, rtt_us: u32, stride: usize, probing: bool) -> usize {
+    let (rate, rtt) = (if probing { (rate_bps as u64).max(1_200_000) } else { rate_bps as u64 }, (rtt_us as u64).clamp(1_000, 1_000_000));
+    let (bdp, max_b) = (((rate * rtt) / 1_000_000) as usize, (((1_500_000u64 * rtt) / 1_000_000) as usize).max(256 * 1024));
+    bdp.saturating_add(stride * 2).div_ceil(stride).max(2).saturating_mul(stride).saturating_add(2048).min(max_b)
+}
+
+/// Pure ACK-aware slow-drain classifier step (zero syscalls; deterministic for unit testing).
+/// Returns `true` iff positive ACK progress (`delta > 0`) was observed in a completed window.
+fn dp_step(w: &mut ConnWan, now: u64, outq: u32, ti: Option<sock::TcpInfo>) -> bool {
+    let Some(ti) = ti.filter(|t| t.bytes_acked > 0) else { return false; };
+    let (win_start, win_ms) = (w.dp_win_ms, down_pace_eff_win_ms(w));
+    let (dt, delta) = (now.saturating_sub(win_start), ti.bytes_acked.wrapping_sub(w.dp_acked_base));
+    w.dp_acked_base = ti.bytes_acked; w.dp_win_ms = now;
+    if ti.min_rtt_us > 0 { w.dp_rtt_us = ti.min_rtt_us; } else if ti.rtt_us > 0 { w.dp_rtt_us = ti.rtt_us; }
+    if win_start == 0 { return false; }
+    if dt > win_ms.saturating_mul(4).max(500).max(down_pace_win_ms(w.dp_rtt_us).saturating_mul(4)) {
+        // M2: stale latch carries no information -> reset unconditionally.
+        w.dp_slow_hits = 0; w.dp_rate = 0; w.dp_fast_shift = 0; w.dp_flags &= !DP_PROBING;
+        if outq <= DP_OUTQ_MIN { w.dp_win_ms = 0; }
+        return false;
+    }
+    if delta == 0 || delta > (1u64 << 62) {
+        if outq <= DP_OUTQ_MIN { w.dp_win_ms = 0; w.dp_slow_hits = 0; w.dp_rate = 0; w.dp_fast_shift = 0; w.dp_flags &= !DP_PROBING; }
+        return false;
+    }
+    let (rate, probing) = (delta.saturating_mul(1000) / dt.max(1), (w.dp_flags & DP_PROBING) != 0);
+    if rate >= DP_SLOW_RATE {
+        w.dp_slow_hits = 0; w.dp_rate = 0; w.dp_flags &= !DP_PROBING; w.dp_probe_ms = now;
+        w.dp_fast_shift = w.dp_fast_shift.saturating_add(1).min(4);
+        if outq <= DP_OUTQ_MIN { w.dp_win_ms = 0; }
+    } else if outq <= DP_OUTQ_MIN {
+        if w.dp_slow_hits < 2 || probing {
+            w.dp_slow_hits = 0; w.dp_rate = 0; w.dp_win_ms = 0; w.dp_fast_shift = 0; w.dp_flags &= !DP_PROBING; w.dp_probe_ms = now;
+        } else if now.saturating_sub(w.dp_probe_ms) >= DP_PROBE_INTERVAL_MS {
+            // M1: keep dp_rate untouched when outq <= 32 KiB (app-limited), still allow periodic recovery probe.
+            w.dp_flags |= DP_PROBING; w.dp_probe_ms = now;
+        }
+    } else {
+        // T1(a): gate initial latch entry on leaving slow start or measurable standing queue buildup.
+        let congested = ti.snd_cwnd >= ti.snd_ssthresh
+            || (ti.min_rtt_us > 0 && ti.rtt_us >= ti.min_rtt_us.saturating_add(ti.min_rtt_us.min(10_000)));
+        if w.dp_slow_hits < 2 && !congested { return true; }
+        w.dp_fast_shift = 0;
+        let was_latched = w.dp_slow_hits >= 2;
+        if !ti.app_limited { w.dp_rate = if w.dp_rate == 0 { rate as u32 } else { ((w.dp_rate as u64 + rate) / 2) as u32 }; }
+        w.dp_slow_hits = w.dp_slow_hits.saturating_add(1).min(2);
+        if probing || (!was_latched && w.dp_slow_hits >= 2) { w.dp_flags &= !DP_PROBING; w.dp_probe_ms = now; }
+        else if was_latched && now.saturating_sub(w.dp_probe_ms) >= DP_PROBE_INTERVAL_MS { w.dp_flags |= DP_PROBING; w.dp_probe_ms = now; }
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -593,7 +697,10 @@ pub struct Worker<E: Engine> {
     bbr_enabled: bool,
     listener_bbr: bool,
     cur_read_slack: usize,
-    sweep_tick: u32,
+    sweep_conn_pass: u32,
+    held_conns: Vec<(u32, u32)>,
+    addr_hints: AddrHintCache,
+    addr_hint_hasher: RandomState,
     /// Pure-userspace `ring` TLS RX/TX scratch & bounded partial-record pools (0 B when TLS unused).
     tls_small_carry: Vec<[u8; tls::SMALL_CARRY_CAP]>,
     free_small_carry: Vec<u32>,
@@ -689,7 +796,8 @@ impl<E: Engine> Worker<E> {
             pass_conns: Vec::new(), free_pass: Vec::new(), pass_gen: 0, pass_blocks: 0,
             preopen_pend_blocks: 0, own_accept_retry_ms: 0,
             conn_wan: Vec::new(), free_wan: Vec::new(),
-            tinfo_budget_rem: TINFO_BUDGET_PER_SWEEP, bbr_enabled, listener_bbr, cur_read_slack: 0, sweep_tick: 0,
+            tinfo_budget_rem: TINFO_BUDGET_PER_SWEEP, bbr_enabled, listener_bbr, cur_read_slack: 0,
+            sweep_conn_pass: 0, held_conns: Vec::new(), addr_hints: AddrHintCache::default(), addr_hint_hasher: RandomState::new(),
             tls_small_carry: Vec::new(), free_small_carry: Vec::new(), tls_ct_blocks: 0,
             tls_ws_tail: [0u8; SCRATCH_HEADROOM], tls_ws_tail_len: 0, in_tls_batch: false,
             tls_tx_buf: Vec::new(),
@@ -1587,15 +1695,8 @@ impl<E: Engine> Worker<E> {
              c.has_flag(cflags::OPAUSED), c.parked_small_head != NIL, c.parked_bulk_head != NIL)
         };
         if state == ConnState::Closing && out_len == 0 {
-            if !shut_wr {
-                self.conns[ci as usize].set_flag(cflags::SHUT_WR);
-                sock::shutdown_write(fd);
-            }
-            if rdhup {
-                sock::drain_rx_trunc(fd);
-                self.close_client(ci);
-                return false;
-            }
+            if !shut_wr { self.conns[ci as usize].set_flag(cflags::SHUT_WR); sock::shutdown_write(fd); }
+            if rdhup { sock::drain_rx_trunc(fd); self.close_client(ci); return false; }
         }
         if opaused && out_len <= self.cfg.out_ctrl_cap / 2 {
             self.conns[ci as usize].clear_flag(cflags::OPAUSED);
@@ -1603,12 +1704,9 @@ impl<E: Engine> Worker<E> {
         }
         let copy_half = self.cfg.out_copy_cap / 2;
         if has_small && out_len < copy_half { self.release_parked_queue(ci, false); }
-        if has_bulk {
-            if self.conns[ci as usize].has_flag(cflags::SPLICE_OK) {
-                self.pump_parked_bulk(ci);
-            } else if out_len < copy_half {
-                self.release_parked_queue(ci, true);
-            }
+        if has_bulk && !self.down_paced_blocked(ci) {
+            if self.conns[ci as usize].has_flag(cflags::SPLICE_OK) { self.pump_parked_bulk(ci); }
+            else if out_len < copy_half { self.release_parked_queue(ci, true); }
         }
         self.conn_alive(ci, cg)
     }
@@ -1895,7 +1993,7 @@ impl<E: Engine> Worker<E> {
                 }
             }
 
-            // WS state: read directly into shared 2 MiB THP ScratchArena at offset SCRATCH_HEADROOM.
+            // WS state: read directly into shared 2 MiB ScratchArena at offset SCRATCH_HEADROOM.
             debug_assert_eq!(self.up_n, 0);
             let mut ask = READ_CAP.min(read_budget.saturating_sub(read_so_far).max(16384));
             if self.conns[ci as usize].over_credit_cnt > 0 {
@@ -2356,6 +2454,7 @@ impl<E: Engine> Worker<E> {
                         if self.streams[stream_idx as usize].has_flag(sflags::IS_UDP) {
                             drop_udp_rest = !self.udp_frag(ci, stream_idx, pos, pos + take, new_rem == 0);
                         } else {
+                            self.stats.add(st::UP_BYTES, take as u64);
                             self.stage_upload(stream_idx, stream_gen, pos, pos + take);
                         }
                     } else if new_rem == 0
@@ -2743,10 +2842,14 @@ impl<E: Engine> Worker<E> {
             PKT_DATA => {
                 let body = &msg[5..];
                 match self.stream_table.get(ci, sid).filter(|&(si, sg)| self.stream_alive(si, sg)) {
-                    Some((si, _)) if self.streams[si as usize].has_flag(sflags::IS_UDP) => self.udp_send(si, body),
+                    Some((si, _)) if self.streams[si as usize].has_flag(sflags::IS_UDP) => {
+                        if body.len() <= UDP_MAX { self.stats.add(st::UP_BYTES, body.len() as u64); }
+                        self.udp_send(si, Src::Bytes(body));
+                    }
                     Some((si, sg)) => {
                         self.begin_data_packet(si, sg, body.len());
                         if !body.is_empty() {
+                            self.stats.add(st::UP_BYTES, body.len() as u64);
                             self.send_upload(si, sg, Src::Bytes(body));
                         } else {
                             self.maybe_grant_credit(si, sg);
@@ -2842,9 +2945,10 @@ impl<E: Engine> Worker<E> {
                         Err(code) => return reject(self, code),
                     };
                     if let Some((si, sg)) = self.open_stream(ci, sid, stream_type, port) {
+                        let proxy_addrs = self.proxy_list();
                         let mut pc = PendingConnect::resolving(si, sg, port, (NIL, 0));
                         pc.deadline_ms = self.now_ms + self.cfg.connect_timeout_ms;
-                        pc.proxy = Some(Box::new(ProxyHs::new(Some(prepared.into()))));
+                        pc.proxy = Some(Box::new(ProxyHs::new(Some(prepared.into()), proxy_addrs)));
                         self.streams[si as usize].pending_idx = self.alloc_pending(pc);
                         self.upstream_dial_proxy(si, sg);
                     }
@@ -2864,17 +2968,20 @@ impl<E: Engine> Worker<E> {
                 }
                 let Some((si, sg)) = self.open_stream(ci, sid, stream_type, port) else { return };
                 self.streams[si as usize].set_flag(sflags::FALLBACK);
+                let host_hash = (!is_udp && self.upstream.is_none()).then(|| self.hash_host(name));
                 let now = self.now_ms;
                 match self.dns.lookup(name, (si, sg), now, &mut self.engine, &mut self.timers) {
-                    Lookup::Done(a) => {
-                        let pi = self.alloc_pending(PendingConnect::resolving(si, sg, port, (NIL, 0)));
-                        self.streams[si as usize].pending_idx = pi;
-                        self.dns_deliver(si, sg, a.iter(), true);
+                    Lookup::Done(a, exp_ms) => {
+                        let mut pc = PendingConnect::resolving(si, sg, port, (NIL, 0));
+                        pc.host_hash = host_hash;
+                        self.streams[si as usize].pending_idx = self.alloc_pending(pc);
+                        self.dns_deliver(si, sg, a.iter(), exp_ms, true);
                     }
                     Lookup::Fail(r) => self.close_stream(si, sg, Some(r)),
                     Lookup::Wait(f) => {
-                        let pi = self.alloc_pending(PendingConnect::resolving(si, sg, port, f));
-                        self.streams[si as usize].pending_idx = pi;
+                        let mut pc = PendingConnect::resolving(si, sg, port, f);
+                        pc.host_hash = host_hash;
+                        self.streams[si as usize].pending_idx = self.alloc_pending(pc);
                         self.drain_dns_events();
                     }
                 }
@@ -2928,6 +3035,13 @@ impl<E: Engine> Worker<E> {
         Some((si, sg))
     }
 
+    #[inline]
+    fn hash_host(&self, host: &str) -> u64 {
+        let mut h = self.addr_hint_hasher.build_hasher();
+        for b in host.strip_suffix('.').unwrap_or(host).bytes() { h.write_u8(b.to_ascii_lowercase()); }
+        h.finish()
+    }
+
     // ---- In-Loop DNS Glue & Sequential Address Fallback ----
 
     /// Apply resolver events: new addresses join the stream's fallback list (each one through the post-DNS
@@ -2939,16 +3053,16 @@ impl<E: Engine> Worker<E> {
             i += 1;
             let pi = if self.stream_alive(ev.si, ev.sg) { self.streams[ev.si as usize].pending_idx } else { NIL };
             if pi != NIL && self.pending_connects[pi as usize].as_ref().is_some_and(|pc| pc.flight == ev.flight) {
-                self.dns_deliver(ev.si, ev.sg, ev.addrs.iter(), ev.end);
+                self.dns_deliver(ev.si, ev.sg, ev.addrs.iter(), ev.exp_ms, ev.end);
             }
         }
         self.dns.events.clear();
         self.finalize_new_connecting();
     }
 
-    fn dns_deliver(&mut self, si: u32, sg: u32, ips: impl Iterator<Item = std::net::IpAddr>, end: bool) {
-        let is_udp = self.streams[si as usize].has_flag(sflags::IS_UDP);
-        let pi = self.streams[si as usize].pending_idx as usize;
+    fn dns_deliver(&mut self, si: u32, sg: u32, ips: impl Iterator<Item = std::net::IpAddr>, dns_exp_ms: u64, end: bool) {
+        let s = &self.streams[si as usize];
+        let (is_udp, st, ci, cg, pi) = (s.has_flag(sflags::IS_UDP), s.state, s.conn_idx, s.conn_gen, s.pending_idx as usize);
         let Some(pc) = self.pending_connects[pi].as_mut() else { return };
         for ip in ips {
             match self.limits.admit_resolved_addr(is_udp, ip, pc.port) {
@@ -2958,16 +3072,26 @@ impl<E: Engine> Worker<E> {
             }
         }
         pc.interleave_tail();
+        pc.dns_exp_ms = pc.dns_exp_ms.min(dns_exp_ms);
         if end {
             pc.flight = (NIL, 0);
         }
+        if self.upstream.is_none() && !is_udp && st == StreamState::Resolving && pc.addr_next == 0 {
+            if let Some(key) = pc.host_hash.map(|h| (ci, cg, h, pc.port)) {
+                if let Some(hint_ip) = self.addr_hints.get(key, self.now_ms) {
+                    if let Some(k) = pc.addrs[..pc.addr_count as usize].iter().position(|a| a.is_some_and(|sa| sa.ip() == hint_ip)) {
+                        if k > 0 { pc.addrs[..=k].rotate_right(1); pc.addr_next = 1; pc.interleave_tail(); pc.addr_next = 0; }
+                        pc.used_hint = true;
+                    } else if end { self.addr_hints.evict(key); }
+                }
+            }
+        }
         if self.upstream.is_some() {
-            if end && self.streams[si as usize].state == StreamState::Resolving {
+            if end && st == StreamState::Resolving {
                 self.upstream_start_resolved(si, sg);
             }
             return;
         }
-        let st = self.streams[si as usize].state;
         if st == StreamState::Resolving {
             self.advance_dial(si, sg);
         } else if st == StreamState::Connecting && pc.addr_next < pc.addr_count {
@@ -3011,6 +3135,15 @@ impl<E: Engine> Worker<E> {
             return self.upstream_fail(si, sg, reason, reason == CLOSE_TIMEOUT, true);
         }
         let pi = self.streams[si as usize].pending_idx;
+        if let Some(pc) = self.pending_connects.get_mut(pi as usize).and_then(|p| p.as_mut()) {
+            if reason == CLOSE_TIMEOUT { pc.had_timeout = true; }
+            if reason != CLOSE_THROTTLED && pc.used_hint && pc.addr_next == 1 {
+                if let Some(h) = pc.host_hash {
+                    let s = &self.streams[si as usize];
+                    self.addr_hints.evict((s.conn_idx, s.conn_gen, h, pc.port));
+                }
+            }
+        }
         let fallback = pi != NIL && self.pending_connects[pi as usize].as_ref().is_some_and(|pc| pc.has_fallback());
         if !fallback || !self.streams[si as usize].has_flag(sflags::FALLBACK) {
             return self.close_stream(si, sg, Some(reason));
@@ -3101,8 +3234,9 @@ impl<E: Engine> Worker<E> {
     fn dial_stream_addr(&mut self, si: u32, sg: u32, addr: SocketAddr) {
         if !self.stream_alive(si, sg) { return; }
         if self.upstream.is_some() {
+            let proxy_addrs = self.proxy_list();
             let mut pc = PendingConnect::single(si, sg, addr, self.now_ms + self.cfg.connect_timeout_ms);
-            pc.proxy = Some(Box::new(ProxyHs::new(None)));
+            pc.proxy = Some(Box::new(ProxyHs::new(None, proxy_addrs)));
             self.streams[si as usize].pending_idx = self.alloc_pending(pc);
             return self.upstream_dial_proxy(si, sg);
         }
@@ -3112,6 +3246,7 @@ impl<E: Engine> Worker<E> {
             SocketAddr::V6(_) => (Family::V6, None),
         };
         let slow_rcvbuf = self.slow_client_target_rcvbuf(self.streams[si as usize].conn_idx);
+        if slow_rcvbuf.is_some() { self.streams[si as usize].set_flag(sflags::LOCAL_RX_CAP); }
         // Fast-path: pop a recycled IPv4 socket before touching global `limits.live_fds` atomics.
         // Never use or return a recycled socket when locking SO_RCVBUF for a slow client.
         let target = if let Some(t) = slow_rcvbuf.is_none().then_some(v4_key).flatten().and_then(|k| self.engine.target_open_pooled(k)) {
@@ -3153,25 +3288,28 @@ impl<E: Engine> Worker<E> {
 
     #[cold] #[inline(never)]
     fn upstream_start_resolved(&mut self, si: u32, sg: u32) {
+        let proxy_addrs = self.proxy_list();
         let pi = self.streams[si as usize].pending_idx as usize;
         let Some(pc) = self.pending_connects[pi].as_mut() else { return };
         if pc.addr_count == 0 { let e = if pc.last_err != 0 { pc.last_err } else { CLOSE_UNREACH }; return self.close_stream(si, sg, Some(e)); }
         pc.sort_ipv4_first_and_cap(upstream::PROXY_TRIES);
         pc.deadline_ms = self.now_ms + self.cfg.connect_timeout_ms;
-        pc.proxy = Some(Box::new(ProxyHs::new(None)));
+        pc.proxy = Some(Box::new(ProxyHs::new(None, proxy_addrs)));
         self.upstream_dial_proxy(si, sg);
     }
 
     #[cold] #[inline(never)]
     fn upstream_dial_proxy(&mut self, si: u32, sg: u32) {
         if !self.stream_alive(si, sg) { return; }
-        let (list, up_port, pi) = (self.proxy_list(), self.upstream.as_ref().expect("upstream").port, self.streams[si as usize].pending_idx as usize);
-        let Some((pidx, tgt_addr, last_err)) = self.pending_connects[pi].as_ref().and_then(|pc| {
+        let (up_port, pi) = (self.upstream.as_ref().expect("upstream").port, self.streams[si as usize].pending_idx as usize);
+        let Some((pidx, proxy_ip, list_len, tgt_addr, last_err)) = self.pending_connects[pi].as_ref().and_then(|pc| {
+            let hs = pc.proxy.as_ref()?;
+            let pidx = hs.proxy_idx as usize;
             let t = pc.addrs.get(pc.addr_next as usize).and_then(|a| *a)
                 .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), pc.port));
-            Some((pc.proxy.as_ref()?.proxy_idx as usize, t, pc.last_err))
+            Some((pidx, hs.proxy_addrs.get(pidx).copied(), hs.proxy_addrs.len(), t, pc.last_err))
         }) else { return };
-        let Some(&proxy_ip) = list.get(pidx) else {
+        let Some(proxy_ip) = proxy_ip else {
             if let Some(ref up) = self.upstream { up.note_fail(); }
             return self.close_stream(si, sg, Some(if last_err != 0 { last_err } else { CLOSE_NETWORK }));
         };
@@ -3191,7 +3329,7 @@ impl<E: Engine> Worker<E> {
         self.streams[si as usize].set_flag(sflags::UPSTREAM_HS);
         if let Some(pc) = self.pending_connects[pi].as_mut() {
             let rem_ms = pc.deadline_ms.saturating_sub(self.now_ms);
-            let rem_proxies = list.len().saturating_sub(pidx).max(1) as u64;
+            let rem_proxies = list_len.saturating_sub(pidx).max(1) as u64;
             let rem_targets = (pc.addr_count.saturating_sub(pc.addr_next)).max(1) as u64;
             let div = if rem_proxies > 1 { rem_proxies } else { rem_targets };
             let slice = if div > 1 { (rem_ms / div).max(1_000).min(rem_ms) } else { rem_ms };
@@ -3225,9 +3363,9 @@ impl<E: Engine> Worker<E> {
 
     #[cold] #[inline(never)]
     fn upstream_tcp_fail(&mut self, si: u32, sg: u32, reason: u8) {
-        let (list_len, pi) = (self.proxy_list().len(), self.streams[si as usize].pending_idx);
+        let pi = self.streams[si as usize].pending_idx;
         if pi != NIL && self.pending_connects[pi as usize].as_ref().is_some_and(|pc| {
-            pc.proxy.as_ref().is_some_and(|hs| (hs.proxy_idx as usize + 1) < list_len) && self.now_ms < pc.deadline_ms
+            pc.proxy.as_ref().is_some_and(|hs| (hs.proxy_idx as usize + 1) < hs.proxy_addrs.len()) && self.now_ms < pc.deadline_ms
         }) {
             return self.upstream_retry(si, sg, pi, reason, false);
         }
@@ -3382,9 +3520,8 @@ impl<E: Engine> Worker<E> {
     fn upstream_fail(&mut self, si: u32, sg: u32, reason: u8, retry: bool, proxy_side: bool) {
         let pi = self.streams[si as usize].pending_idx;
         if retry && pi != NIL {
-            let list_len = self.proxy_list().len();
             if let Some(pc) = self.pending_connects[pi as usize].as_ref().filter(|pc| self.now_ms < pc.deadline_ms) {
-                let more_proxy = pc.proxy.as_ref().is_some_and(|hs| (hs.proxy_idx as usize + 1) < list_len);
+                let more_proxy = pc.proxy.as_ref().is_some_and(|hs| (hs.proxy_idx as usize + 1) < hs.proxy_addrs.len());
                 let more_addr = pc.proxy.as_ref().is_some_and(|hs| hs.name.is_none()) && (pc.addr_next + 1) < pc.addr_count;
                 if more_addr && !(proxy_side && more_proxy) {
                     return self.upstream_retry(si, sg, pi, reason, true);
@@ -3394,7 +3531,10 @@ impl<E: Engine> Worker<E> {
                 }
             }
         }
-        if !retry { if let Some(ref up) = self.upstream { up.note_fail(); } }
+        let step = self.pending_connects.get(pi as usize).and_then(|p| p.as_ref()).and_then(|pc| pc.proxy.as_ref()).map(|h| h.step);
+        if !retry || (proxy_side && !matches!(step, Some(ProxyStep::SocksReply | ProxyStep::HttpReply))) {
+            if let Some(ref up) = self.upstream { up.note_fail(); }
+        }
         self.close_stream(si, sg, Some(reason));
     }
 
@@ -3440,7 +3580,6 @@ impl<E: Engine> Worker<E> {
         if si == NIL || !self.stream_alive(si, sg) {
             return;
         }
-        self.stats.add(st::UP_BYTES, data_len as u64);
         let s = &mut self.streams[si as usize];
         s.since += 1;
         s.u_recv += 1;
@@ -3492,6 +3631,7 @@ impl<E: Engine> Worker<E> {
         let data_start = *pos;
         *pos += take;
         if si != NIL && self.stream_alive(si, sg) {
+            self.stats.add(st::UP_BYTES, take as u64);
             let s = &self.streams[si as usize];
             if take == data_len
                 && data_len <= 1024
@@ -3674,11 +3814,18 @@ impl<E: Engine> Worker<E> {
     #[inline(always)]
     fn promote_connected(&mut self, si: u32) {
         let s = &mut self.streams[si as usize];
-        let (was_preopen, pblks, ci, cg) = (s.is_preopen(), s.pend_blocks as usize, s.conn_idx, s.conn_gen);
+        let (was_preopen, pblks, ci, cg, is_udp) = (s.is_preopen(), s.pend_blocks as usize, s.conn_idx, s.conn_gen, s.has_flag(sflags::IS_UDP));
         s.state = StreamState::Open;
         if was_preopen { self.release_preopen_pend(ci, cg, pblks); }
         let pc = std::mem::replace(&mut self.streams[si as usize].pending_idx, NIL);
         if pc != NIL {
+            if self.upstream.is_none() && !is_udp {
+                if let Some(p) = self.pending_connects.get(pc as usize).and_then(|x| x.as_ref()).filter(|p| p.addr_next > 1 && p.had_timeout) {
+                    if let (Some(h), Some(sa)) = (p.host_hash, p.addrs[(p.addr_next - 1) as usize]) {
+                        self.addr_hints.put((ci, cg, h, p.port), sa.ip(), self.now_ms.saturating_add(ADDR_HINT_TTL_MS).min(p.dns_exp_ms), self.now_ms);
+                    }
+                }
+            }
             self.release_dns_pending(si, pc);
         }
     }
@@ -3801,6 +3948,7 @@ impl<E: Engine> Worker<E> {
         if (self.conns[ci as usize].xflags & xflags::BEHIND_PROXY) == 0 {
             self.conns[ci as usize].xflags |= xflags::BEHIND_PROXY;
             self.stats.add(st::BEHIND_PROXY, 1);
+            if self.down_paced_blocked(ci) { self.clear_down_pace_block(ci, true); }
         }
         if config_pinned {
             let wi = self.ensure_conn_wan(ci);
@@ -4385,10 +4533,12 @@ impl<E: Engine> Worker<E> {
                 };
                 if u_recv > 0 || existing_cidx != NIL {
                     let cidx = self.ensure_credit(si);
+                    let active_sample = backlog > 0 || u_recv > self.credits[cidx as usize].mark_recv;
                     let last_tinfo = self.credits[cidx as usize].last_tinfo_ms;
                     let target_ti = if is_open
                         && !is_udp
                         && wan
+                        && active_sample
                         && (last_tinfo == 0 || now32.wrapping_sub(last_tinfo) >= 50)
                         && self.take_tinfo_budget()
                     {
@@ -4508,11 +4658,7 @@ impl<E: Engine> Worker<E> {
     /// Returns `true` iff a waiter was woken and pushed onto `ready_streams`.
     fn pump_parked_bulk(&mut self, ci: u32) -> bool {
         let c = &self.conns[ci as usize];
-        if c.state != ConnState::Ws
-            || !c.has_flag(cflags::SPLICE_OK)
-            || !matches!(c.writer, WriterState::Idle)
-            || (c.xflags & xflags::BULK_INFLIGHT) != 0
-        {
+        if c.state != ConnState::Ws || !c.has_flag(cflags::SPLICE_OK) || !matches!(c.writer, WriterState::Idle) || (c.xflags & xflags::BULK_INFLIGHT) != 0 {
             return false;
         }
         while self.conns[ci as usize].parked_bulk_head != NIL {
@@ -4520,16 +4666,10 @@ impl<E: Engine> Worker<E> {
             let nxt = self.streams[si as usize].next_aux;
             let c = &mut self.conns[ci as usize];
             c.parked_bulk_head = nxt;
-            if nxt == NIL {
-                c.parked_bulk_tail = NIL;
-            }
-            if c.parked_bulk_wait == si {
-                c.parked_bulk_wait = NIL;
-            }
+            if nxt == NIL { c.parked_bulk_tail = NIL; }
+            if c.parked_bulk_wait == si { c.parked_bulk_wait = NIL; }
             self.streams[si as usize].next_aux = NIL;
-            if self.streams[si as usize].state != StreamState::Open {
-                continue;
-            }
+            if self.streams[si as usize].state != StreamState::Open { continue; }
             self.conns[ci as usize].xflags |= xflags::BULK_INFLIGHT;
             self.aux_set(si, AUX_BULK_TOKEN);
             self.unpark_one(si);
@@ -4554,9 +4694,7 @@ impl<E: Engine> Worker<E> {
 
     fn unpark_one(&mut self, si: u32) {
         let s = &mut self.streams[si as usize];
-        if s.state != StreamState::Open {
-            return;
-        }
+        if s.state != StreamState::Open { return; }
         let sg = s.gen;
         s.park = Park::Released;
         // Deferred to Phase 2 ready_streams loop (zero re-entrancy into flush_client_out);
@@ -4565,25 +4703,14 @@ impl<E: Engine> Worker<E> {
     }
 
     fn read_target(&mut self, si: u32, sg: u32) {
-        if !self.stream_alive(si, sg) {
-            return;
-        }
+        if !self.stream_alive(si, sg) { return; }
         let s = &self.streams[si as usize];
-        if s.state != StreamState::Open || s.park != Park::Run {
-            return;
-        }
-        if s.has_flag(sflags::IS_UDP) {
-            return self.udp_read(si, sg);
-        }
+        if s.state != StreamState::Open || s.park != Park::Run { return; }
+        if s.has_flag(sflags::IS_UDP) { return self.udp_read(si, sg); }
         let sock_idx = s.sock_idx;
-        if sock_idx == NIL {
-            self.close_stream(si, sg, None);
-            return;
-        }
-        let (fd, sock_slot) = match self.sock_slots[sock_idx as usize].target.as_ref() {
-            Some(t) => (t.fd(), t.slot()),
-            None => return,
-        };
+        if sock_idx == NIL { self.close_stream(si, sg, None); return; }
+        let Some(t) = self.sock_slots[sock_idx as usize].target.as_ref() else { return };
+        let (fd, sock_slot) = (t.fd(), t.slot());
         self.read_target_open(si, sg, fd, sock_slot);
     }
 
@@ -4591,72 +4718,46 @@ impl<E: Engine> Worker<E> {
     #[inline]
     fn read_target_open(&mut self, si: u32, sg: u32, fd: RawFd, sock_slot: Slot) {
         let ci = self.streams[si as usize].conn_idx as usize;
-        if self.conns.get(ci).is_some_and(|c| c.xflags & xflags::WSPROXY != 0) {
-            self.read_target_wsproxy(si, sg, fd, sock_slot);
-        } else {
-            self.read_framed::<false>(si, sg, fd, sock_slot);
-        }
+        if self.conns.get(ci).is_some_and(|c| c.xflags & xflags::WSPROXY != 0) { self.read_target_wsproxy(si, sg, fd, sock_slot); }
+        else { self.read_framed::<false>(si, sg, fd, sock_slot); }
     }
 
     #[cold] #[inline(never)]
-    fn read_target_wsproxy(&mut self, si: u32, sg: u32, fd: RawFd, sock_slot: Slot) {
-        self.read_framed::<true>(si, sg, fd, sock_slot);
-    }
+    fn read_target_wsproxy(&mut self, si: u32, sg: u32, fd: RawFd, sock_slot: Slot) { self.read_framed::<true>(si, sg, fd, sock_slot); }
 
     fn read_framed<const RAW: bool>(&mut self, si: u32, sg: u32, fd: RawFd, sock_slot: Slot) {
         // (Wisp payload prefix, small header, 126-form header): 5/7/9 for Wisp DATA, 0/2/4 for raw WS.
         let (ex, hs, hb) = if RAW { (0usize, 2usize, 4usize) } else { (5, 7, 9) };
         for iter in 0..BUDGET_READ {
-            if iter > 0 && !self.stream_alive(si, sg) {
-                return;
-            }
+            if iter > 0 && !self.stream_alive(si, sg) { return; }
             let s = &self.streams[si as usize];
-            if s.state != StreamState::Open || s.park != Park::Run {
-                return;
-            }
+            if s.state != StreamState::Open || s.park != Park::Run { return; }
             let (ci, cg, sid, rdhup, urg, bulk, small_rx) = (
-                s.conn_idx,
-                s.conn_gen,
-                s.sid,
-                s.has_flag(sflags::RDHUP),
-                s.has_flag(sflags::URG),
-                s.has_flag(sflags::BULK),
-                s.has_flag(sflags::SMALL_RX),
+                s.conn_idx, s.conn_gen, s.sid, s.has_flag(sflags::RDHUP),
+                s.has_flag(sflags::URG), s.has_flag(sflags::BULK), s.has_flag(sflags::SMALL_RX),
             );
-            if !self.conn_alive(ci, cg) {
-                self.close_stream(si, sg, None);
-                return;
-            }
-            if self.conns[ci as usize].state != ConnState::Ws {
-                return;
-            }
+            if !self.conn_alive(ci, cg) { self.close_stream(si, sg, None); return; }
+            if self.conns[ci as usize].state != ConnState::Ws { return; }
 
             // Zero-copy bulk download (`splice`), or pure-userspace TLS L2-hot record-shaped TX fast path.
             if bulk {
-                if self.conns[ci as usize].has_flag(cflags::SPLICE_OK) {
-                    match self.splice_target(si, sg, fd, sock_slot) {
-                        Flow::Next => continue,
-                        Flow::Stop => return,
-                        Flow::Copy => {}
-                    }
+                let flow = if self.conns[ci as usize].has_flag(cflags::SPLICE_OK) {
+                    self.splice_target(si, sg, fd, sock_slot)
                 } else if !RAW && self.conns[ci as usize].has_flag(cflags::TLS) {
-                    match self.user_tls_tx_target(si, sg, fd, sock_slot) {
-                        Flow::Next => continue,
-                        Flow::Stop => return,
-                        Flow::Copy => {}
-                    }
-                }
+                    self.user_tls_tx_target(si, sg, fd, sock_slot)
+                } else { Flow::Copy };
+                match flow { Flow::Next => continue, Flow::Stop => return, Flow::Copy => {} }
             }
 
-            // Copy-path output cap (`out_copy_cap`, default 128 KiB).
-            if self.user_tx_queued(ci) >= self.cfg.out_copy_cap {
+            // Copy-path output cap (`out_copy_cap`, default 128 KiB) + ACK-aware bulk TLS admission.
+            if (bulk && self.conns[ci as usize].has_flag(cflags::TLS) && self.down_pace_admit(ci, tls::TLS_MAX_PLAIN + 22) == Some(0))
+                || self.user_tx_queued(ci) >= self.cfg.out_copy_cap
+            {
                 self.park_stream(si, bulk);
                 return;
             }
 
-            let Some((blk_id, base_off, free_space, was_fresh)) =
-                self.conns[ci as usize].out.try_reserve_tail(&mut self.pool, 4096)
-            else {
+            let Some((blk_id, base_off, free_space, was_fresh)) = self.conns[ci as usize].out.try_reserve_tail(&mut self.pool, 4096) else {
                 // Worker-wide pool-waiter queue: resumes when ANY connection frees blocks.
                 self.streams[si as usize].park = Park::Parked;
                 self.pool_waiters.push_back((si, sg));
@@ -4667,10 +4768,7 @@ impl<E: Engine> Worker<E> {
             // and at +9 for large/bulk streams (zero copy_within on downloads).
             let max_read = (free_space - hb).min(BLOCK_SIZE - hb);
             let read_off = if small_rx { base_off + hs } else { base_off + hb };
-            let outcome = {
-                let b = self.pool.get_mut(blk_id);
-                sock::read_into(fd, &mut b.data[read_off..read_off + max_read])
-            };
+            let outcome = sock::read_into(fd, &mut self.pool.get_mut(blk_id).data[read_off..read_off + max_read]);
 
             match outcome {
                 ReadOutcome::Bytes(n) => {
@@ -4678,36 +4776,18 @@ impl<E: Engine> Worker<E> {
                     let plen = n + ex;
                     let b = self.pool.get_mut(blk_id);
                     let frame_len = if plen <= 125 {
-                        let ho = if small_rx {
-                            base_off
-                        } else if was_fresh {
-                            // Fresh block: leave payload at +hb, write the small header just before it (zero slide).
-                            b.head = (hb - hs) as u32;
-                            hb - hs
-                        } else {
-                            b.data.copy_within(base_off + hb..base_off + hb + n, base_off + hs);
-                            base_off
-                        };
-                        b.data[ho] = 0x80 | OP_BIN;
-                        b.data[ho + 1] = plen as u8;
-                        if !RAW {
-                            b.data[ho + 2] = PKT_DATA;
-                            b.data[ho + 3..ho + 7].copy_from_slice(&sid.to_le_bytes());
-                        }
+                        let ho = if small_rx { base_off }
+                            else if was_fresh { b.head = (hb - hs) as u32; hb - hs }
+                            else { b.data.copy_within(base_off + hb..base_off + hb + n, base_off + hs); base_off };
+                        b.data[ho] = 0x80 | OP_BIN; b.data[ho + 1] = plen as u8;
+                        if !RAW { b.data[ho + 2] = PKT_DATA; b.data[ho + 3..ho + 7].copy_from_slice(&sid.to_le_bytes()); }
                         b.len = (ho + 2 + plen) as u32;
                         2 + plen
                     } else {
-                        if small_rx {
-                            b.data.copy_within(base_off + hs..base_off + hs + n, base_off + hb);
-                        }
-                        b.data[base_off] = 0x80 | OP_BIN;
-                        b.data[base_off + 1] = 126;
-                        b.data[base_off + 2] = (plen >> 8) as u8;
-                        b.data[base_off + 3] = plen as u8;
-                        if !RAW {
-                            b.data[base_off + 4] = PKT_DATA;
-                            b.data[base_off + 5..base_off + 9].copy_from_slice(&sid.to_le_bytes());
-                        }
+                        if small_rx { b.data.copy_within(base_off + hs..base_off + hs + n, base_off + hb); }
+                        b.data[base_off] = 0x80 | OP_BIN; b.data[base_off + 1] = 126;
+                        b.data[base_off + 2] = (plen >> 8) as u8; b.data[base_off + 3] = plen as u8;
+                        if !RAW { b.data[base_off + 4] = PKT_DATA; b.data[base_off + 5..base_off + 9].copy_from_slice(&sid.to_le_bytes()); }
                         b.len = (base_off + 4 + plen) as u32;
                         4 + plen
                     };
@@ -4715,35 +4795,31 @@ impl<E: Engine> Worker<E> {
                     let c = &mut self.conns[ci as usize];
                     c.out.bytes += frame_len as u32;
                     c.set_flag(cflags::DOWN_ACTIVE);
-                    if matches!(c.writer, WriterState::Idle) {
-                        c.writer = WriterState::Tail;
-                    }
+                    if matches!(c.writer, WriterState::Idle) { c.writer = WriterState::Tail; }
                     self.mark_dirty(ci);
 
                     let s = &mut self.streams[si as usize];
                     s.clear_flag(sflags::WROTE_SINCE_READ);
                     s.set_flag(sflags::LANE_READ);
-                    if plen <= 125 {
-                        if !small_rx {
-                            s.set_flag(sflags::SMALL_RX);
-                        }
-                    } else if small_rx {
-                        s.clear_flag(sflags::SMALL_RX);
-                    }
+                    if plen <= 125 { if !small_rx { s.set_flag(sflags::SMALL_RX); } }
+                    else if small_rx { s.clear_flag(sflags::SMALL_RX); }
                     if n >= max_read && max_read >= 16384 {
+                        // Cap local multiplexed wss:// bulk target RX buffers before autotuning triggers tcp_mem pressure.
+                        if !bulk && !RAW && !s.has_flag(sflags::LOCAL_RX_CAP)
+                            && self.upstream.is_none() && self.conns[ci as usize].has_flag(cflags::TLS)
+                            && self.conns[ci as usize].stream_count >= 4
+                            && !self.limits.small_budget_caps()
+                            && sock::tcp_info(fd).zip(sock::so_meminfo(fd)).is_some_and(|(t, m)| should_cap_local_tls_rx(t.min_rtt_us, m))
+                            && sock::set_rcvbuf(fd, 384 * 1024).is_ok()
+                        {
+                            s.set_flag(sflags::LOCAL_RX_CAP);
+                        }
                         s.set_flag(sflags::BULK);
                         self.maybe_arm_bulk_lowat(ci);
                     }
 
-                    if self.conns[ci as usize].out.len() >= self.cfg.out_copy_cap / 2
-                        && !self.flush_client_out(ci)
-                    {
-                        return;
-                    }
-                    if n < max_read && !rdhup && !urg {
-                        self.engine.rearm(sock_slot, Dir::In);
-                        return;
-                    }
+                    if self.conns[ci as usize].out.len() >= self.cfg.out_copy_cap / 2 && !self.flush_client_out(ci) { return; }
+                    if n < max_read && !rdhup && !urg { self.engine.rearm(sock_slot, Dir::In); return; }
                 }
                 other => {
                     if was_fresh {
@@ -5004,8 +5080,18 @@ impl<E: Engine> Worker<E> {
             if next != NIL {
                 self.streams[next as usize].prev_in_conn = prev;
             }
-            self.conns[ci as usize].stream_count =
-                self.conns[ci as usize].stream_count.saturating_sub(1);
+            let prev_sc = self.conns[ci as usize].stream_count;
+            self.conns[ci as usize].stream_count = prev_sc.saturating_sub(1);
+            if prev_sc >= 2 && self.conns[ci as usize].stream_count == 1
+                && self.conns[ci as usize].has_flag(cflags::TLS)
+                && self.conns[ci as usize].has_flag(cflags::DOWN_ACTIVE)
+                && (self.conns[ci as usize].xflags & (xflags::BEHIND_PROXY | xflags::IS_UNIX)) == 0
+            {
+                let wi = self.ensure_conn_wan(ci);
+                self.conn_wan[wi as usize].as_mut().unwrap().dp_mux_ms = self.now_ms.max(1);
+            } else if self.conns[ci as usize].stream_count == 0 && self.down_paced_blocked(ci) {
+                self.clear_down_pace_block(ci, false);
+            }
             if self.streams[si as usize].park == Park::Parked {
                 self.unlink_parked(ci, si);
             }
@@ -5052,12 +5138,21 @@ impl<E: Engine> Worker<E> {
             self.streams[tail as usize].next_aux = si;
         }
         c.held_count += 1;
+        let (cg, need_track) = (c.gen, (c.xflags & xflags::IN_HELD_LIST) == 0);
+        c.xflags |= xflags::IN_HELD_LIST;
         self.held_total += 1;
         let s = &mut self.streams[si as usize];
-        s.state = StreamState::CloseHeld;
-        s.next_aux = NIL;
-        s.held_seq = covered;
-        s.held_born_ms = self.now_ms as u32;
+        (s.state, s.next_aux, s.held_seq, s.held_born_ms) = (StreamState::CloseHeld, NIL, covered, self.now_ms as u32);
+        if need_track {
+            if self.held_conns.len() >= GATE_PER_WORKER {
+                let conns = &mut self.conns;
+                self.held_conns.retain(|&(hci, hcg)| conns.get_mut(hci as usize).is_some_and(|hc| {
+                    if hc.state == ConnState::Ws && hc.gen == hcg { if hc.held_count > 0 { return true; } hc.xflags &= !xflags::IN_HELD_LIST; }
+                    false
+                }));
+            }
+            self.held_conns.push((ci, cg));
+        }
         if let Some(p) = ping {
             let _ = self.push_seq_ping(ci, p);
         }
@@ -5208,6 +5303,9 @@ impl<E: Engine> Worker<E> {
         if pass_idx != NIL { self.release_pass(pass_idx); }
         self.drop_client_streams(ci);
         self.release_held(ci, |_| true);
+        if let Some(w) = (wan_idx != NIL).then(|| self.conn_wan.get(wan_idx as usize)).flatten().and_then(Option::as_ref) {
+            self.timers.cancel(w.dp_timer);
+        }
         slab_free(&mut self.conn_wan, &mut self.free_wan, wan_idx);
         out.clear(&mut self.pool); frag.clear(&mut self.pool);
         let mut zc_unacked = Vec::new();
@@ -5263,8 +5361,9 @@ impl<E: Engine> Worker<E> {
         }
         unmask_in_place(&mut self.scratch.as_mut_slice()[start..start + take], mask);
         if take == len {
+            self.stats.add(st::UP_BYTES, len as u64);
             if len == 0 {
-                self.udp_send(si, &[]);
+                self.udp_send(si, Src::Bytes(&[]));
             } else {
                 self.stage_upload(si, sg, start, start + len);
             }
@@ -5296,20 +5395,23 @@ impl<E: Engine> Worker<E> {
         }
         let d = self.conns[ci as usize].frag.to_vec(&self.pool); // cold: a datagram split across client reads
         self.clear_frag(ci);
-        self.udp_send(si, &d);
+        self.stats.add(st::UP_BYTES, d.len() as u64);
+        self.udp_send(si, Src::Bytes(&d));
         true
     }
 
-    fn udp_send(&mut self, si: u32, data: &[u8]) {
+    fn udp_send(&mut self, si: u32, src: Src<'_>) {
         let bidx = self.streams[si as usize].up_bucket;
         if bidx != NO_BUCKET {
             let sg = self.streams[si as usize].gen;
             self.flush_bucket(bidx as usize);
             if !self.stream_alive(si, sg) { return; }
         }
+        let dlen = src.get(&self.scratch).len();
         match self.streams[si as usize].state {
-            StreamState::Open if data.len() <= UDP_MAX => {
+            StreamState::Open if dlen <= UDP_MAX => {
                 let fd = self.udp_fds[si as usize];
+                let data = src.get(&self.scratch);
                 // An ICMP error left by an earlier datagram fails this send once: retry it (the stream lives on).
                 if matches!(sock::send_flags(fd, data, 0), Err(e) if sock::udp_soft_error(&e)) {
                     let _ = sock::send_flags(fd, data, 0);
@@ -5317,17 +5419,17 @@ impl<E: Engine> Worker<E> {
             }
             // Datagrams sent while the name resolves wait as `[u16 len][bytes]` records (16 KiB per stream),
             // charged through `pend_account` so MEM_HARD and worker pend caps account for them.
-            StreamState::Resolving if self.streams[si as usize].pend_len() + data.len() + 2 <= 16 * 1024 => {
-                let add = data.len() + 2;
+            StreamState::Resolving if self.streams[si as usize].pend_len() + dlen + 2 <= 16 * 1024 => {
+                let add = dlen + 2;
                 let (ci, cg, sg) = { let s = &self.streams[si as usize]; (s.conn_idx, s.conn_gen, s.gen) };
                 if !self.check_pend_caps_before_append(si, sg, add) {
                     return;
                 }
-                let rec = [&(data.len() as u16).to_le_bytes()[..], data].concat();
+                let hdr = (dlen as u16).to_le_bytes();
                 let before = self.pool.live_blocks();
                 let was_empty = self.streams[si as usize].pend_is_empty();
                 let mut pend = self.streams[si as usize].pend();
-                if pend.try_push_slice(&mut self.pool, &rec) {
+                if pend.try_push_two(&mut self.pool, &hdr, src.get(&self.scratch)) {
                     let added = self.pool.live_blocks() - before;
                     self.streams[si as usize].set_pend(pend);
                     self.note_pend_added(si, was_empty, added);
@@ -5389,7 +5491,7 @@ impl<E: Engine> Worker<E> {
             let mut off = 0;
             while off + 2 <= q.len() {
                 let n = u16::from_le_bytes([q[off], q[off + 1]]) as usize;
-                self.udp_send(si, &q[off + 2..off + 2 + n]);
+                self.udp_send(si, Src::Bytes(&q[off + 2..off + 2 + n]));
                 off += 2 + n;
             }
         }
@@ -5401,10 +5503,11 @@ impl<E: Engine> Worker<E> {
         match self.streams[si as usize].state {
             StreamState::Open => {}
             StreamState::Resolving => {
+                let sg = self.streams[si as usize].gen;
                 for k in 0..len {
                     let (a, b) = self.up_bufs[bidx].ranges[k];
-                    let d = self.scratch.as_slice()[a as usize..b as usize].to_vec();
-                    self.udp_send(si, &d);
+                    self.udp_send(si, Src::Scratch(a as usize, b as usize));
+                    if !self.stream_alive(si, sg) { return; }
                 }
                 return;
             }
@@ -5489,6 +5592,7 @@ impl<E: Engine> Worker<E> {
                         self.conns[ci as usize].out = out;
                     }
                     if !ok { pool_full = true; break 'batch; }
+                    self.stats.add(st::DOWN_BYTES, dlen as u64);
                     moved += dlen.max(1024); // charge >= 1 KiB/frame so tiny-datagram GRO floods yield within 1024 frames
                     if !tx_blocked && self.user_tx_queued(ci) >= half_cap {
                         if !self.flush_udp_out(ci, si, sg) { return; }
@@ -5531,6 +5635,7 @@ impl<E: Engine> Worker<E> {
                     self.dns.on_timer(entry.idx, entry.gen, self.now_ms, &mut self.engine, &mut self.timers);
                     self.drain_dns_events();
                 }
+                TimerKind::DownPace => self.on_down_pace_timer(entry.idx, entry.gen),
             }
         }
     }
@@ -5538,7 +5643,23 @@ impl<E: Engine> Worker<E> {
     #[cold] #[inline(never)]
     fn run_periodic_sweep(&mut self) {
         self.tinfo_budget_rem = TINFO_BUDGET_PER_SWEEP;
-        self.sweep_tick = self.sweep_tick.wrapping_add(1);
+        if !self.held_conns.is_empty() {
+            let (now32, mut i) = (self.now_ms as u32, 0usize);
+            while i < self.held_conns.len() {
+                let (ci, cg) = self.held_conns[i];
+                if !self.conn_alive(ci, cg) || self.conns[ci as usize].state != ConnState::Ws { self.held_conns.swap_remove(i); continue; }
+                let held = self.conns[ci as usize].held_count;
+                if held > 0 {
+                    self.release_held(ci, |s| now32.wrapping_sub(s.held_born_ms) >= GATE_CAP_MS);
+                    if !self.conn_alive(ci, cg) || self.conns[ci as usize].state != ConnState::Ws { self.held_conns.swap_remove(i); continue; }
+                    if self.conns[ci as usize].held_count < held { self.conns[ci as usize].seq.flags |= seqflags::GATE_LOST; }
+                }
+                if self.conns[ci as usize].held_count == 0 {
+                    self.conns[ci as usize].xflags &= !xflags::IN_HELD_LIST;
+                    self.held_conns.swap_remove(i);
+                } else { i += 1; }
+            }
+        }
         if self.pending_connects.len() > self.free_pending.len() {
             let len = self.pending_connects.len();
             let mut cur = self.sweep_pending_cur % len;
@@ -5613,10 +5734,16 @@ impl<E: Engine> Worker<E> {
         if self.live_conns > 0 && !self.conns.is_empty() {
             let len = self.conns.len();
             let mut cur = self.sweep_conn_cur % len;
+            let phase_mask: u32 = match len.div_ceil(SWEEP_SCAN_CAP) { 0..=1 => 7, 2 => 3, 3..=4 => 1, _ => 0 };
             let (now32, now_us32, stall_ms) = (self.now_ms as u32, self.now_us as u32, self.cfg.pend_stall_ms);
             for _ in 0..len.min(SWEEP_SCAN_CAP) {
+                let pass = self.sweep_conn_pass;
                 let ci = cur;
-                cur = if cur + 1 == len { 0 } else { cur + 1 };
+                cur += 1;
+                if cur == len {
+                    cur = 0;
+                    self.sweep_conn_pass = self.sweep_conn_pass.wrapping_add(1);
+                }
                 let st = self.conns[ci].state;
                 if st == ConnState::Closing {
                     if now32.wrapping_sub(self.conns[ci].close_deadline_ms) < 0x8000_0000 { self.close_client(ci as u32); }
@@ -5649,17 +5776,14 @@ impl<E: Engine> Worker<E> {
                 if !self.conn_alive(ci32, cg) { continue; }
                 if let Some(pseq) = self.conns[ci].seq.maybe_next_ping(now32, now_us32) { let _ = self.push_seq_ping(ci32, pseq); }
                 if !self.conn_alive(ci32, cg) { continue; }
-                let held = self.conns[ci].held_count;
-                if held > 0 {
-                    self.release_held(ci32, |s| now32.wrapping_sub(s.held_born_ms) >= GATE_CAP_MS);
-                    if !self.conn_alive(ci32, cg) { continue; }
-                    if self.conns[ci].held_count < held { self.conns[ci].seq.flags |= seqflags::GATE_LOST; }
-                }
                 let copy_half = self.cfg.out_copy_cap / 2;
                 let c = &mut self.conns[ci];
                 if c.parked_bulk_head == NIL && c.out.is_empty() && matches!(c.writer, WriterState::Idle) { c.clear_flag(cflags::DOWN_ACTIVE); }
                 // 50 ms safety net: ensure a parked bulk queue on an idle writer can never strand.
-                if self.conns[ci].parked_bulk_head != NIL {
+                if self.down_pace_eligible(ci32) && self.conns[ci].has_flag(cflags::DOWN_ACTIVE) && !self.down_paced_blocked(ci32) {
+                    self.down_pace_sweep(ci32);
+                }
+                if self.conns[ci].parked_bulk_head != NIL && !self.down_paced_blocked(ci32) {
                     if self.conns[ci].has_flag(cflags::SPLICE_OK) {
                         self.pump_parked_bulk(ci32);
                     } else if self.user_tx_queued(ci32) < copy_half {
@@ -5686,7 +5810,7 @@ impl<E: Engine> Worker<E> {
                             let sg = s.gen;
                             // Defeat Linux sk_stream_write_space 1/3-SNDBUF EPOLLOUT hysteresis on slow targets:
                             // phase-staggered ~400 ms probe (with PROBE_MIN_DRAIN 4 KiB floor) + pre-kill probe.
-                            if elapsed >= stall_ms || (elapsed >= 300 && ((self.sweep_tick ^ sc) & 7) == 0) {
+                            if elapsed >= stall_ms || (elapsed >= 300 && ((pass ^ sc) & phase_mask) == 0) {
                                 self.flush_stream_pending(sc, sg, true);
                                 if !self.conn_alive(ci32, cg) {
                                     break;
@@ -6600,42 +6724,24 @@ impl<E: Engine> Worker<E> {
     /// contiguous TLS record slots using `ring 0.17.14` + plain `send()`.
     #[inline(never)]
     fn flush_user_tx(&mut self, ci: u32) -> bool {
-        let (fd, cg, slot, ts) = {
-            let c = &self.conns[ci as usize];
-            (c.fd, c.gen, c.slot, c.tls_slot)
-        };
+        let (fd, cg, slot, ts) = { let c = &self.conns[ci as usize]; (c.fd, c.gen, c.slot, c.tls_slot) };
         if ts == NIL { self.close_client(ci); return false; }
 
         // 1. Drain any already-encrypted ciphertext tail first (strict FIFO wire order).
         let ct_blocked = {
-            let Some(Some(Session::User(u))) = self.tls_sess.get_mut(ts as usize) else {
-                self.close_client(ci); return false;
-            };
+            let Some(Some(Session::User(u))) = self.tls_sess.get_mut(ts as usize) else { self.close_client(ci); return false; };
             if !u.tx.ct_tail.is_empty() {
                 match u.tx.ct_tail.writev_to(&mut self.pool, fd) {
                     Ok((_, wb)) => wb,
-                    Err(_) => {
-                        self.conns[ci as usize].tflags |= tflags::NOTIFIED;
-                        self.close_client(ci);
-                        return false;
-                    }
+                    Err(_) => { self.conns[ci as usize].tflags |= tflags::NOTIFIED; self.close_client(ci); return false; }
                 }
-            } else {
-                false
-            }
+            } else { false }
         };
-        if ct_blocked {
-            self.engine.rearm(slot, Dir::Out);
-            return true;
-        }
+        if ct_blocked { self.engine.rearm(slot, Dir::Out); return true; }
 
         // 2. Owed TLS 1.3 KeyUpdate(0): seal under old key, rotate TX key, send/spill before any new data.
         if self.conns[ci as usize].has_flag(cflags::OWED_CONTROL) {
-            match self.send_user_key_update(ci) {
-                Some(true) => {}
-                Some(false) => return true,
-                None => return false,
-            }
+            match self.send_user_key_update(ci) { Some(true) => {} Some(false) => return true, None => return false }
         }
 
         // 3. Encrypt pending plaintext `c.out` in L2-hot contiguous slots and send in 1 syscall per batch.
@@ -6670,24 +6776,14 @@ impl<E: Engine> Worker<E> {
                     if tx_rekey { break; }
                 }
                 self.conns[ci as usize].out = out;
-                if tx_rekey {
-                    self.conns[ci as usize].set_flag(cflags::OWED_CONTROL);
-                }
+                if tx_rekey { self.conns[ci as usize].set_flag(cflags::OWED_CONTROL); }
                 match sock::send_flags(fd, &self.tls_tx_buf[..total_wire], 0) {
                     Ok(Some(n)) if n == total_wire => {
                         if tx_rekey {
-                            match self.send_user_key_update(ci) {
-                                Some(true) => {}
-                                Some(false) => return true,
-                                None => return false,
-                            }
+                            match self.send_user_key_update(ci) { Some(true) => {} Some(false) => return true, None => return false }
                         }
                     }
-                    Ok(Some(0)) | Err(_) => {
-                        self.conns[ci as usize].tflags |= tflags::NOTIFIED;
-                        self.close_client(ci);
-                        return false;
-                    }
+                    Ok(Some(0)) | Err(_) => { self.conns[ci as usize].tflags |= tflags::NOTIFIED; self.close_client(ci); return false; }
                     res => {
                         let sent = match res { Ok(Some(n)) => n, _ => 0 };
                         let buf = std::mem::take(&mut self.tls_tx_buf);
@@ -6703,11 +6799,8 @@ impl<E: Engine> Worker<E> {
         let queued = self.user_tx_queued(ci);
         if queued == 0 && !self.conns[ci as usize].has_flag(cflags::OWED_CONTROL) {
             let c = &mut self.conns[ci as usize];
-            c.writer = WriterState::Idle;
-            c.clear_flag(cflags::DIRTY);
-        } else {
-            self.conns[ci as usize].writer = WriterState::Tail;
-        }
+            c.writer = WriterState::Idle; c.clear_flag(cflags::DIRTY);
+        } else { self.conns[ci as usize].writer = WriterState::Tail; }
 
         // 4. Closing: encrypt + send `close_notify` directly into plain TCP send queue (no kTLS tick).
         let (state, shut_wr, rdhup, notified, opaused, has_small, has_bulk) = {
@@ -6720,10 +6813,7 @@ impl<E: Engine> Worker<E> {
             let mut notify_sent = notified;
             if !notify_sent {
                 let mut abuf = [0u8; 64];
-                let wire = match self.tls_sess.get_mut(ts as usize) {
-                    Some(Some(Session::User(u))) => u.seal_alert(1, 0, &mut abuf),
-                    _ => None,
-                };
+                let wire = match self.tls_sess.get_mut(ts as usize) { Some(Some(Session::User(u))) => u.seal_alert(1, 0, &mut abuf), _ => None };
                 if let Some(wire) = wire {
                     self.conns[ci as usize].tflags |= tflags::NOTIFIED;
                     match sock::send_flags(fd, &abuf[..wire], 0) {
@@ -6734,19 +6824,11 @@ impl<E: Engine> Worker<E> {
                             return self.spill_user_ct_tail(ci, &abuf[sent..wire], true);
                         }
                     }
-                } else {
-                    self.close_client(ci);
-                    return false;
-                }
+                } else { self.close_client(ci); return false; }
             }
             if notify_sent {
-                if !shut_wr {
-                    self.conns[ci as usize].set_flag(cflags::SHUT_WR);
-                    sock::shutdown_write(fd);
-                }
-                if rdhup && self.maybe_finish_user_closing(ci) {
-                    return false;
-                }
+                if !shut_wr { self.conns[ci as usize].set_flag(cflags::SHUT_WR); sock::shutdown_write(fd); }
+                if rdhup && self.maybe_finish_user_closing(ci) { return false; }
             }
         }
         if opaused && queued <= self.cfg.out_ctrl_cap / 2 {
@@ -6755,8 +6837,115 @@ impl<E: Engine> Worker<E> {
         }
         let copy_half = self.cfg.out_copy_cap / 2;
         if has_small && queued < copy_half { self.release_parked_queue(ci, false); }
-        if has_bulk && queued < copy_half { self.release_parked_queue(ci, true); }
+        if has_bulk && queued < copy_half && !self.down_paced_blocked(ci) { self.release_parked_queue(ci, true); }
         self.conn_alive(ci, cg)
+    }
+
+    #[inline]
+    fn down_pace_eligible(&self, ci: u32) -> bool {
+        let c = &self.conns[ci as usize];
+        c.state == ConnState::Ws && c.has_flag(cflags::TLS)
+            && (c.xflags & (xflags::BEHIND_PROXY | xflags::IS_UNIX)) == 0
+            && (c.stream_count > 1 || (c.stream_count == 1 && c.seq.wan_idx != NIL
+                && self.conn_wan.get(c.seq.wan_idx as usize).and_then(Option::as_ref)
+                    .is_some_and(|w| w.dp_mux_ms != 0 && self.now_ms.saturating_sub(w.dp_mux_ms) < DP_MUX_GRACE_MS)))
+    }
+
+    #[inline]
+    fn down_paced_blocked(&self, ci: u32) -> bool {
+        let wi = self.conns[ci as usize].seq.wan_idx;
+        wi != NIL && self.conn_wan.get(wi as usize).and_then(Option::as_ref).is_some_and(|w| (w.dp_flags & DP_BLOCKED) != 0)
+    }
+
+    fn clear_down_pace_block(&mut self, ci: u32, reset_state: bool) {
+        let wi = self.conns[ci as usize].seq.wan_idx;
+        if let Some(w) = (wi != NIL).then(|| self.conn_wan.get_mut(wi as usize)).flatten().and_then(Option::as_mut) {
+            self.timers.cancel(std::mem::replace(&mut w.dp_timer, NIL_TIMER));
+            w.dp_flags &= !(DP_BLOCKED | DP_PROBING);
+            w.dp_backoff_ms = 10; w.dp_stall_ms = 0;
+            if reset_state { w.dp_slow_hits = 0; w.dp_rate = 0; w.dp_win_ms = 0; w.dp_fast_shift = 0; }
+        }
+        if self.conns[ci as usize].parked_bulk_head != NIL { self.release_parked_queue(ci, true); }
+    }
+
+    fn down_pace_rem(&self, ci: u32, outq: u32, stride: usize) -> Option<usize> {
+        let wi = self.conns[ci as usize].seq.wan_idx;
+        let w = (wi != NIL).then(|| self.conn_wan.get(wi as usize)).flatten().and_then(Option::as_ref)?;
+        if w.dp_slow_hits < 2 { return None; }
+        let b = down_pace_budget_bytes(w.dp_rate, w.dp_rtt_us, stride, (w.dp_flags & DP_PROBING) != 0);
+        Some(b.saturating_sub((outq as usize).saturating_add(self.user_tx_queued(ci))))
+    }
+
+    fn down_pace_sample(&mut self, ci: u32, fd: RawFd, outq: u32, charge_budget: bool) -> bool {
+        let (wi, now) = (self.ensure_conn_wan(ci), self.now_ms.max(1));
+        let (win_start, eff_win) = { let w = self.conn_wan[wi as usize].as_ref().unwrap(); (w.dp_win_ms, down_pace_eff_win_ms(w)) };
+        if win_start == 0 && outq <= DP_OUTQ_MIN { self.conn_wan[wi as usize].as_mut().unwrap().dp_probe_ms = now; return false; }
+        if win_start != 0 && now.saturating_sub(win_start) < eff_win { return false; }
+        if charge_budget { if self.tinfo_budget_rem == 0 { return false; } self.tinfo_budget_rem -= 1; }
+        let ti = sock::tcp_info(fd);
+        dp_step(self.conn_wan[wi as usize].as_mut().unwrap(), now, outq, ti)
+    }
+
+    fn down_pace_sweep(&mut self, ci: u32) {
+        if self.tinfo_budget_rem == 0 { return; }
+        let (fd, wi, parked) = { let c = &self.conns[ci as usize]; (c.fd, c.seq.wan_idx, c.parked_bulk_head != NIL) };
+        if let Some(w) = (wi != NIL).then(|| self.conn_wan.get(wi as usize)).flatten().and_then(Option::as_ref) {
+            if w.dp_slow_hits >= 2 || (w.dp_win_ms != 0 && self.now_ms.saturating_sub(w.dp_win_ms) < down_pace_eff_win_ms(w)) { return; }
+            if w.dp_win_ms == 0 && !parked { return; }
+        } else if !parked { return; }
+        if let Some(outq) = sock::outq_bytes(fd) { self.down_pace_sample(ci, fd, outq, true); }
+    }
+
+    fn down_pace_admit(&mut self, ci: u32, stride: usize) -> Option<usize> {
+        if !self.down_pace_eligible(ci) {
+            if self.down_paced_blocked(ci) { self.clear_down_pace_block(ci, false); }
+            return None;
+        }
+        let (fd, wi) = { let c = &self.conns[ci as usize]; (c.fd, c.seq.wan_idx) };
+        if let Some(w) = (wi != NIL).then(|| self.conn_wan.get(wi as usize)).flatten().and_then(Option::as_ref) {
+            if (w.dp_flags & DP_BLOCKED) != 0 { return Some(0); }
+            if w.dp_slow_hits < 2 {
+                let eff = down_pace_eff_win_ms(w);
+                if w.dp_win_ms != 0 && self.now_ms.saturating_sub(w.dp_win_ms) < eff { return None; }
+                if w.dp_win_ms == 0 && w.dp_probe_ms != 0 && self.now_ms.saturating_sub(w.dp_probe_ms) < eff { return None; }
+            }
+        }
+        let outq = sock::outq_bytes(fd)?;
+        self.down_pace_sample(ci, fd, outq, false);
+        let rem = self.down_pace_rem(ci, outq, stride)?;
+        if rem >= stride { return Some((rem / stride).clamp(1, TLS_TX_SLOTS)); }
+        let (cg, wi) = { let c = &self.conns[ci as usize]; (c.gen, c.seq.wan_idx) };
+        let w = self.conn_wan[wi as usize].as_mut().unwrap();
+        w.dp_flags |= DP_BLOCKED; w.dp_last_outq = outq; w.dp_backoff_ms = 10; w.dp_stall_ms = self.now_ms.max(1);
+        if w.dp_timer == NIL_TIMER {
+            w.dp_timer = self.timers.schedule(self.now_ms.saturating_add(10), TimerEntry { kind: TimerKind::DownPace, idx: ci, gen: cg });
+        }
+        Some(0)
+    }
+
+    fn on_down_pace_timer(&mut self, ci: u32, cg: u32) {
+        if !self.conn_alive(ci, cg) { return; }
+        let wi = self.conns[ci as usize].seq.wan_idx;
+        let Some((last_outq, bo, stall_ms, rtt_us)) = (wi != NIL).then(|| self.conn_wan.get_mut(wi as usize)).flatten().and_then(Option::as_mut).and_then(|w| {
+            if (w.dp_flags & DP_BLOCKED) == 0 { return None; }
+            w.dp_timer = NIL_TIMER;
+            Some((w.dp_last_outq, w.dp_backoff_ms, w.dp_stall_ms, w.dp_rtt_us))
+        }) else { return; };
+        if !self.down_pace_eligible(ci) || self.conns[ci as usize].parked_bulk_head == NIL { return self.clear_down_pace_block(ci, false); }
+        let (fd, ts) = { let c = &self.conns[ci as usize]; (c.fd, c.tls_slot) };
+        let Some(outq) = sock::outq_bytes(fd) else { return self.clear_down_pace_block(ci, true); };
+        let ack_prog = if outq < last_outq || bo < 100 { self.down_pace_sample(ci, fd, outq, false) } else { false };
+        let stride = match self.tls_sess.get(ts as usize) { Some(Some(Session::User(u))) => u.tx.proto.tx_slot_stride(), _ => tls::TLS_MAX_PLAIN + 22 };
+        if self.down_pace_rem(ci, outq, stride).is_none_or(|rem| rem >= stride) {
+            self.clear_down_pace_block(ci, false);
+        } else if let Some(w) = self.conn_wan.get_mut(wi as usize).and_then(Option::as_mut) {
+            let now = self.now_ms.max(1);
+            if outq < last_outq || ack_prog { w.dp_backoff_ms = 10; w.dp_stall_ms = now; }
+            else if now.saturating_sub(stall_ms) < down_pace_win_ms(rtt_us) { w.dp_backoff_ms = 10; }
+            else { w.dp_backoff_ms = match bo { 0..=10 => 20, 11..=20 => 50, 21..=50 => 100, 51..=100 => 250, 101..=250 => 500, _ => 1000 }; }
+            w.dp_last_outq = outq;
+            w.dp_timer = self.timers.schedule(self.now_ms.saturating_add(w.dp_backoff_ms as u64), TimerEntry { kind: TimerKind::DownPace, idx: ci, gen: cg });
+        }
     }
 
     #[inline]
@@ -6796,12 +6985,12 @@ impl<E: Engine> Worker<E> {
         let (mut got, mut copied_n, mut disable_zc) = (false, 0u64, false);
         let trunc = sock::recv_zc_errqueue(fd, |lo, hi, copied| {
             got = true;
-            if copied { copied_n += 1; }
             if let Some(Some(Session::User(u))) = tls_sess.get_mut(ts as usize) {
                 let done = u.tx.zc.complete_range(lo, hi, |zb| {
                     if soft_or_hard { drop(zb); *zc_live = zc_live.saturating_sub(1); }
                     else { zc_free.push(zb); }
                 });
+                if copied { copied_n += done as u64; }
                 disable_zc |= u.tx.zc.record_completion(copied, done, ZC_COPIED_LIMIT);
             }
         });
@@ -6845,7 +7034,8 @@ impl<E: Engine> Worker<E> {
         let c = &mut self.conns[ci as usize];
         c.writer = if tx_rekey { WriterState::Tail } else { WriterState::Idle };
         c.aimd_quantum = aimd_next(q_base, true, n);
-        if c.parked_bulk_head != NIL {
+        let has_bulk = c.parked_bulk_head != NIL;
+        if has_bulk && !self.down_paced_blocked(ci) {
             self.release_parked_queue(ci, true);
             if self.stream_alive(si, sg) { self.enqueue_stream_ready(si, sg); }
             return Flow::Stop;
@@ -6947,13 +7137,19 @@ impl<E: Engine> Worker<E> {
             return Flow::Stop;
         }
         let pressure_max = if live >= data_cap / 2 { (self.cfg.out_copy_cap / stride).max(1) } else { TLS_TX_SLOTS };
-        let want_slots = (q_base as usize / tls::TLS_MAX_PLAIN).clamp(1, TLS_TX_SLOTS).min(cap_slots).min(pressure_max);
+        let pace_max = match self.down_pace_admit(ci, stride) {
+            Some(0) => { self.park_stream(si, true); return Flow::Stop; }
+            Some(s) => s,
+            None => TLS_TX_SLOTS,
+        };
+        let paced = pace_max < TLS_TX_SLOTS;
+        let want_slots = (q_base as usize / tls::TLS_MAX_PLAIN).clamp(1, TLS_TX_SLOTS).min(cap_slots).min(pressure_max).min(pace_max);
         let (ctrl_len, c_unix, c_zc_off) = {
             let c = &self.conns[ci as usize];
             (c.out.len(), (c.xflags & xflags::IS_UNIX) != 0, (c.tflags & tflags::ZC_DISABLED) != 0)
         };
         let zc_buf = if E::ZEROCOPY && self.zc_worker_cap > 0 && !self.mem_soft_active && !self.mem_hard_active
-            && want_slots >= 2 && !c_unix && !c_zc_off && self.now_ms >= self.zc_enobufs_until_ms
+            && !paced && want_slots >= 2 && !c_unix && !c_zc_off && self.now_ms >= self.zc_enobufs_until_ms
         { self.try_take_zc_buf(ci, ts) } else { None };
 
         if let Some(mut zb) = zc_buf {
@@ -8755,6 +8951,31 @@ mod park_tests {
         w.now_ms = (u32::MAX as u64) + 1_010;
         assert!((w.now_ms as u32).wrapping_sub(mark_ms) < 50, "u32 wrapping_sub must preserve 50 ms cooldown past 49.7 days");
 
+        // 5. P1f: 139 idle previously-active streams + 1 continuing oldest uploader (sid 1 at tail of streams_head).
+        let mut oldest_si = NIL;
+        let mut cur = w.conns[ci4 as usize].streams_head;
+        while cur != NIL {
+            if w.streams[cur as usize].sid == 1 { oldest_si = cur; }
+            let cidx = w.streams[cur as usize].credit_idx;
+            if cidx != NIL { w.credits[cidx as usize].mark_recv = w.streams[cur as usize].u_recv; }
+            cur = w.streams[cur as usize].next_in_conn;
+        }
+        assert_ne!(oldest_si, NIL);
+        // Push an unretired credit epoch on the newest idle stream (first_si) to verify idle epoch retirement stays intact.
+        w.credits[first_cidx as usize].pushed(3, 64);
+        assert_eq!(w.credits[first_cidx as usize].nue, 1);
+        // Advance only the oldest stream (sid 1) so it is the lone active uploader.
+        w.streams[oldest_si as usize].u_recv += 4;
+        w.streams[oldest_si as usize].u_bytes += 4 * 16384;
+        w.now_ms = (u32::MAX as u64) + 1_200;
+        w.conn_wan[wi4 as usize].as_mut().unwrap().last_tcpi_ms = (w.now_ms as u32).max(1);
+        let t_before = w.stats.get(st::TINFO_TARGET);
+        w.credit_on_pong(ci4, 3, 50_000, true);
+        assert_eq!(w.stats.get(st::TINFO_TARGET) - t_before, 1, "only the 1 active uploader must consume TCP_INFO budget");
+        let oldest_cidx = w.streams[oldest_si as usize].credit_idx;
+        assert_eq!(w.credits[oldest_cidx as usize].last_tinfo_ms, (w.now_ms as u32).max(1), "oldest active stream must receive TCP_INFO sample");
+        assert_eq!(w.credits[first_cidx as usize].nue, 0, "idle stream credit epoch must still retire on PONG");
+
         w.close_client(ci4);
         for p in peers { sock::close_raw_fd(p); }
         sock::close_raw_fd(cli4);
@@ -9405,6 +9626,68 @@ mod park_tests {
         sock::close_raw_fd(lfd);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t3_zc_copied_counts_per_send_across_coalesced_range() {
+        if !sock::probe_so_zerocopy() { return; }
+        let (lfd, _) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 8).unwrap();
+        let cfg = Arc::new(Config { tls_tx_zerocopy: TlsTxZc::On, ..Default::default() });
+        let lim = Arc::new(Limits::new(&cfg, 1024));
+        let eng = crate::io::epoll::EpollEngine::new(sock::PipeBudget::with_max(4)).unwrap();
+        let acc = Arc::new(AcceptCoordinator::new(vec![eng.waker()], 10));
+        let mut w = Worker::new(0, eng, cfg.clone(), lim, Arc::new(WorkerControl::new()), acc, Arc::new(AtomicBool::new(false)), lfd).unwrap();
+        w.zc_worker_cap = 8;
+
+        let ls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cli_peer = std::net::TcpStream::connect(ls.local_addr().unwrap()).unwrap();
+        let (srv, _) = ls.accept().unwrap();
+        srv.set_nonblocking(true).unwrap();
+        cli_peer.set_nonblocking(true).unwrap();
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(srv);
+        sock::set_zerocopy(fd).unwrap();
+        let (ci, _) = w.alloc_conn();
+        let slot = Slot::new(SlotKind::Client, ci, 1);
+        w.engine.register(fd, slot, Kind::Stream).unwrap();
+        let (sess, _) = tls::UserSession::new_test_tls13(&[0x42; 16], [0x11; 12]);
+        let ts = w.alloc_tls(Session::User(Box::new(sess)));
+        let c = &mut w.conns[ci as usize];
+        c.fd = fd; c.slot = slot; c.state = ConnState::Ws; c.tls_slot = ts;
+        c.set_flag(cflags::TLS | cflags::READABLE);
+        c.tflags |= tflags::ZC_ACTIVE;
+        w.live_conns += 1;
+
+        // Issue 3 back-to-back loopback MSG_ZEROCOPY sends before draining MSG_ERRQUEUE so Linux
+        // coalesces their SO_EE_CODE_ZEROCOPY_COPIED completions into one [0..=2] range (on kernels
+        // that do not coalesce, each cmsg carries done==1 and the sum still verifies exact 3 == sent).
+        let mut sent = 0u64;
+        for _ in 0..3 {
+            let mut zb = sock::ZcBuf::new().unwrap();
+            zb.as_mut_slice()[..4096].fill(0x55);
+            if let sock::ZcSend::Sent(n) = sock::send_zc(fd, &zb.as_slice()[..4096]) {
+                assert_eq!(n, 4096);
+                if let Some(Some(Session::User(u))) = w.tls_sess.get_mut(ts as usize) {
+                    let id = u.tx.zc.next_id;
+                    u.tx.zc.next_id = id.wrapping_add(1);
+                    u.tx.zc.inflight.push(tls::ZcInflight { id, sent_ms: w.now_ms, buf: zb });
+                    w.zc_live_slots += 1;
+                    sent += 1;
+                }
+            }
+        }
+        assert_eq!(sent, 3);
+        let mut sink = [0u8; 16384];
+        for _ in 0..40 {
+            while matches!(std::io::Read::read(&mut cli_peer, &mut sink), Ok(n) if n > 0) {}
+            w.drain_zc_errqueue(ci);
+            if w.zc_inflight_len(ci) == 0 { break; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(w.zc_inflight_len(ci), 0, "all 3 ZC buffers must be reclaimed");
+        assert_eq!(w.stats.get(st::ZC_COPIED), 3, "ZC_COPIED must count per-send done (3), not 1 per cmsg");
+        w.shutdown_all();
+        sock::close_raw_fd(lfd);
+    }
+
     #[test]
     fn default_motd_and_server_header_wire() {
         let ver_tag = format!("finalwisp/{}", crate::config::VERSION);
@@ -9743,7 +10026,7 @@ mod park_tests {
         let mut held_blocks = Vec::new();
         while let Some(b) = w.pool.alloc() { held_blocks.push(b); }
         w.set_hpaused(ci);
-        w.udp_send(si4, &[0x42; 64]);
+        w.udp_send(si4, Src::Bytes(&[0x42; 64]));
         assert!(!w.conns[ci as usize].has_flag(cflags::HPAUSED), "udp_send(!try_push_slice) must clear stale HPAUSED");
         for b in held_blocks { w.pool.release(b); }
 
@@ -9908,7 +10191,8 @@ mod park_tests {
         pc.push("198.51.100.1:80".parse().unwrap());
         pc.push("198.51.100.2:80".parse().unwrap());
         pc.deadline_ms = 11_000;
-        pc.proxy = Some(Box::new(ProxyHs::new(None)));
+        let pa = w.proxy_list();
+        pc.proxy = Some(Box::new(ProxyHs::new(None, pa)));
         w.streams[si as usize].pending_idx = w.alloc_pending(pc);
         w.upstream_dial_proxy(si, sg);
         assert!(w.stream_alive(si, sg));
@@ -9944,7 +10228,8 @@ mod park_tests {
         let (si2, sg2) = w.open_stream(ci, 2, STREAM_TCP, 80).unwrap();
         let mut pc2 = PendingConnect::resolving(si2, sg2, 80, (NIL, 0));
         pc2.deadline_ms = 11_000;
-        pc2.proxy = Some(Box::new(ProxyHs::new(Some("closed.example".into()))));
+        let pa2 = w.proxy_list();
+        pc2.proxy = Some(Box::new(ProxyHs::new(Some("closed.example".into()), pa2)));
         w.streams[si2 as usize].pending_idx = w.alloc_pending(pc2);
         w.upstream_dial_proxy(si2, sg2);
         let pi2 = w.streams[si2 as usize].pending_idx as usize;
@@ -10064,10 +10349,10 @@ mod park_tests {
         w.scratch.as_mut_slice()[..5].copy_from_slice(b"FIRST");
         w.stage_upload(si, sg, 0, 5);
         assert_ne!(w.streams[si as usize].up_bucket, NO_BUCKET);
-        w.udp_send(si, &[]);
+        w.udp_send(si, Src::Bytes(&[]));
         w.scratch.as_mut_slice()[8..13].copy_from_slice(b"THIRD");
         w.stage_upload(si, sg, 8, 13);
-        w.udp_send(si, b"FOURTH");
+        w.udp_send(si, Src::Bytes(b"FOURTH"));
         w.flush_all_staged();
 
         let mut got = Vec::new();
@@ -10191,5 +10476,862 @@ mod park_tests {
 
         w.shutdown_all();
         for fd in [tgt1, tgt2, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p0_worker_mixed_size_upload_grants_continue_on_exhaustion() {
+        let (mut w, lfd) = test_worker();
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+        // Established low-latency connection with prior answered PING (credit_active == true).
+        w.conns[ci as usize].seq.pongs = 1;
+        let (si, sg, tgt_peer) = attach_bulk_stream(&mut w, ci, 1);
+
+        // Feed 1 MiB + 127x 256 B with empty target queue -> packet 128 exhausts initial 128 credit.
+        w.begin_data_packet(si, sg, 1024 * 1024);
+        w.after_stream_write(si, sg);
+        for _ in 0..127 {
+            w.begin_data_packet(si, sg, 256);
+            w.after_stream_write(si, sg);
+        }
+        assert!(w.streams[si as usize].credit > 0 && w.streams[si as usize].since == 0,
+            "exhausting credit on 1MiB+127x256B must emit a positive CONTINUE and reset since");
+        w.flush_dirty();
+        let mut buf = [0u8; 256];
+        let got = match sock::read_into(cli_peer, &mut buf) {
+            ReadOutcome::Bytes(n) => n,
+            other => panic!("expected CONTINUE frame on client socket, got {other:?}"),
+        };
+        // Unmasked server WS binary frame carrying Wisp PKT_CONTINUE (0x03) for sid 1.
+        assert!(got >= 11 && buf[0] == (0x80 | OP_BIN) && buf[2] == PKT_CONTINUE);
+        assert_eq!(u32::from_le_bytes(buf[3..7].try_into().unwrap()), 1);
+        let grant_n = u32::from_le_bytes(buf[7..11].try_into().unwrap());
+        assert!(grant_n >= 1, "granted CONTINUE must be positive");
+
+        // Packet 129 progresses immediately.
+        w.begin_data_packet(si, sg, 256);
+        assert_eq!(w.streams[si as usize].u_recv, 129);
+
+        // Parked stream still respects credit_pace (PACE_HELD) when spent.
+        w.streams[si as usize].park = Park::Parked;
+        w.streams[si as usize].since = w.streams[si as usize].credit;
+        w.maybe_grant_credit(si, sg);
+        assert!(w.streams[si as usize].has_flag(sflags::PACE_HELD), "parked stream must still hold PACE_HELD");
+
+        w.shutdown_all();
+        for fd in [tgt_peer, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p1a_sweep_phase_parity_8192_8193_16384_slots() {
+        for slab_len in [8_192usize, 8_193, 16_384] {
+            for want_parity in [0u32, 1] {
+                let mut cfg = Config { workers: 1, allow_loopback: true, ..Default::default() };
+                cfg.pend_worker_cap = 2 * 1024 * 1024;
+                let limits = Arc::new(Limits::new(&cfg, 1024));
+                let eng = TestEngine::new().unwrap();
+                let accept = Arc::new(AcceptCoordinator::new(vec![eng.waker()], 10));
+                let (lfd, _) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 4).unwrap();
+                let mut w = Worker::new(0, eng, Arc::new(cfg), limits, Arc::new(WorkerControl::new()), accept, Arc::new(AtomicBool::new(false)), lfd).unwrap();
+                let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+                assert!(ci < 4096);
+                while w.conns.len() < slab_len {
+                    w.conns.push(Conn::new_free(1));
+                }
+
+                // Allocate streams until we get one matching want_parity (0 = even, 1 = odd).
+                let mut dummies = Vec::new();
+                let (si, sg, peer) = loop {
+                    let (s, g, p) = attach_bulk_stream(&mut w, ci, (dummies.len() + 1) as u32);
+                    if (s & 1) == want_parity { break (s, g, p); }
+                    dummies.push((s, g, p));
+                };
+                for (ds, dg, dp) in dummies {
+                    w.close_stream(ds, dg, None);
+                    sock::close_raw_fd(dp);
+                }
+
+                // Fill target SNDBUF to EAGAIN, queue 128 KiB pend, then drain peer so target is writable without EPOLLOUT.
+                let sidx = w.streams[si as usize].sock_idx;
+                let fd = w.sock_slots[sidx as usize].target.as_ref().unwrap().fd();
+                let small: libc::c_int = 8192;
+                unsafe {
+                    libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&small as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                }
+                let z = [0x11u8; 4096];
+                while matches!(sock::send_flags(fd, &z, 0), Ok(Some(n)) if n > 0) {}
+                w.now_ms = 1_000;
+                let mut pend = w.streams[si as usize].pend();
+                assert!(pend.try_push_slice(&mut w.pool, &vec![0x33u8; 128 * 1024]));
+                w.streams[si as usize].set_pend(pend);
+                w.streams[si as usize].pend_blocks = 4;
+                w.streams[si as usize].acct = 128 * 1024;
+                w.streams[si as usize].last_pend_progress_ms = 1_000;
+                w.pend_account(ci, si, 128 * 1024, 0);
+
+                let mut drain = [0u8; 16384];
+                while matches!(sock::read_into(peer, &mut drain), ReadOutcome::Bytes(n) if n > 0) {}
+
+                // Advance clock in 50 ms increments without delivering writable events: must probe and progress <= 800 ms.
+                let mut progressed = false;
+                for step in 1..=16u64 {
+                    w.now_ms = 1_000 + step * 50;
+                    w.run_periodic_sweep();
+                    if w.streams[si as usize].last_pend_progress_ms > 1_000 {
+                        progressed = true;
+                        break;
+                    }
+                }
+                assert!(progressed, "slab_len={slab_len} parity={want_parity} must progress within 800 ms");
+                assert!(w.stream_alive(si, sg));
+
+                w.shutdown_all();
+                for fd in [peer, cli_peer, lfd] { sock::close_raw_fd(fd); }
+            }
+        }
+    }
+
+    #[test]
+    fn v201_p1b_proxy_dns_refresh_preserves_inflight_failover_cursor() {
+        fn peer_ip(fd: RawFd) -> IpAddr {
+            let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            assert_eq!(unsafe { libc::getpeername(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) }, 0);
+            assert_eq!(ss.ss_family as libc::c_int, libc::AF_INET);
+            let sa: &libc::sockaddr_in = unsafe { &*(&ss as *const _ as *const libc::sockaddr_in) };
+            IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+        }
+        let ip_a = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        let ip_b = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let (lfd_a, sa_a) = sock::bind_tcp_listener(SocketAddr::new(ip_a, 0), 8).unwrap();
+        let (lfd_b, _sa_b) = sock::bind_tcp_listener(SocketAddr::new(ip_b, sa_a.port()), 8).unwrap();
+
+        let (mut w, lfd) = test_worker();
+        let up = Arc::new(upstream::parse_url(&format!("socks5://proxy.example:{}", sa_a.port())).unwrap());
+        up.addrs.publish(Ok(vec![ip_a, ip_b]), 1);
+        w.attach_m5b(None, Some(Arc::clone(&up))).unwrap();
+
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+        let (si1, sg1) = w.open_stream(ci, 1, STREAM_TCP, 80).unwrap();
+        w.now_ms = 1_000;
+        let mut pc1 = PendingConnect::resolving(si1, sg1, 80, (NIL, 0));
+        pc1.push("198.51.100.1:80".parse().unwrap());
+        pc1.deadline_ms = 11_000;
+        let snap1 = w.proxy_list();
+        pc1.proxy = Some(Box::new(ProxyHs::new(None, snap1)));
+        w.streams[si1 as usize].pending_idx = w.alloc_pending(pc1);
+        w.upstream_dial_proxy(si1, sg1);
+        let (fd1a, _) = w.stream_target(si1).expect("first dial must have socket");
+        assert_eq!(peer_ip(fd1a), ip_a, "first dial must target A");
+
+        // Mid-connect DNS refresh reorders [A, B] -> [B, A].
+        up.addrs.publish(Ok(vec![ip_b, ip_a]), 2);
+
+        // Simulate A failing: stream 1 must advance to B (NOT retry A!).
+        w.now_ms = 2_000;
+        w.upstream_tcp_fail(si1, sg1, CLOSE_TIMEOUT);
+        assert!(w.stream_alive(si1, sg1));
+        let (fd1b, _) = w.stream_target(si1).expect("second dial must have socket");
+        assert_eq!(peer_ip(fd1b), ip_b, "failover after DNS reorder must dial B, not repeat A");
+
+        // A new stream must receive the refreshed order [B, A] and dial B first.
+        let (si2, sg2) = w.open_stream(ci, 2, STREAM_TCP, 80).unwrap();
+        let mut pc2 = PendingConnect::resolving(si2, sg2, 80, (NIL, 0));
+        pc2.push("198.51.100.1:80".parse().unwrap());
+        pc2.deadline_ms = 12_000;
+        let snap2 = w.proxy_list();
+        pc2.proxy = Some(Box::new(ProxyHs::new(None, snap2)));
+        w.streams[si2 as usize].pending_idx = w.alloc_pending(pc2);
+        w.upstream_dial_proxy(si2, sg2);
+        let (fd2a, _) = w.stream_target(si2).expect("new stream dial must have socket");
+        assert_eq!(peer_ip(fd2a), ip_b, "subsequent stream must use refreshed order [B, A]");
+
+        w.shutdown_all();
+        for fd in [lfd_a, lfd_b, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p1c_held_close_expires_within_300ms_at_32768_slots() {
+        let (mut w, lfd) = test_worker();
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+        assert_eq!(ci, 0);
+        while w.conns.len() < 32_768 {
+            w.conns.push(Conn::new_free(1));
+        }
+        // Position conn cursor right past ci=0 so a full 32,768-slot conn scan would take 400 ms (8 sweeps).
+        w.sweep_conn_cur = SWEEP_SCAN_CAP;
+        w.now_ms = 1_000;
+        w.now_us = 1_000_000;
+
+        let (si, sg, tgt_peer) = attach_bulk_stream(&mut w, ci, 7);
+        w.close_stream(si, sg, Some(CLOSE_VOLUNTARY));
+        assert_eq!(w.conns[ci as usize].held_count, 1);
+        assert_eq!(w.held_total, 1);
+        assert_eq!(w.held_conns.len(), 1);
+        assert_ne!(w.conns[ci as usize].xflags & xflags::IN_HELD_LIST, 0);
+
+        // Advance in 50 ms steps without PONG: still held at 200 ms, released by 250-300 ms!
+        for step in 1..=4u64 {
+            w.now_ms = 1_000 + step * 50;
+            w.run_periodic_sweep();
+            assert_eq!(w.conns[ci as usize].held_count, 1, "must stay held at +{} ms", step * 50);
+        }
+        w.now_ms = 1_250;
+        w.run_periodic_sweep();
+        assert_eq!(w.conns[ci as usize].held_count, 0, "must expire by 250-300 ms despite 32,768 conn slots");
+        assert_eq!(w.held_total, 0);
+        assert!(w.held_conns.is_empty());
+        assert_eq!(w.conns[ci as usize].xflags & xflags::IN_HELD_LIST, 0);
+        assert_ne!(w.conns[ci as usize].seq.flags & seqflags::GATE_LOST, 0);
+
+        // Verify GATE_PER_WORKER=1024 cap & PONG ordering remain intact.
+        w.conns[ci as usize].seq.flags &= !seqflags::GATE_LOST;
+        w.conns[ci as usize].seq.out_seq = 0;
+        w.now_ms = 2_000;
+        let (s1, g1, p1) = attach_bulk_stream(&mut w, ci, 11);
+        w.close_stream(s1, g1, Some(CLOSE_VOLUNTARY));
+        let seq1 = w.conns[ci as usize].seq.out_seq;
+        let (s2, g2, p2) = attach_bulk_stream(&mut w, ci, 12);
+        w.close_stream(s2, g2, Some(CLOSE_VOLUNTARY));
+        assert_eq!(w.conns[ci as usize].held_count, 2);
+        // PONG for seq1 releases s1 only (s2 is covered by next_seq).
+        let mut pong = [0u8; 10];
+        pong[..2].copy_from_slice(&PING_TAG);
+        pong[2..10].copy_from_slice(&(seq1 as u64).to_le_bytes());
+        w.handle_ws_control(ci, OP_PONG, &pong, false);
+        assert_eq!(w.conns[ci as usize].held_count, 1, "PONG for seq1 must release only s1, keeping s2 ordered");
+
+        w.shutdown_all();
+        for fd in [tgt_peer, p1, p2, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p1d_traffic_byte_accounting_tcp_partial_and_udp_paths() {
+        let (mut w, lfd) = test_worker();
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+
+        // 1. 16 KiB TCP DATA frame interrupted after 1 KiB -> UP_BYTES increases by 1024, NOT 16384.
+        let (tsi, _tsg, tgt_peer) = attach_bulk_stream(&mut w, ci, 1);
+        let u0 = w.stats.get(st::UP_BYTES);
+        let mut pos = 0usize;
+        w.scratch.as_mut_slice()[..1024].fill(0x55);
+        assert!(w.dispatch_data_frame(ci, &mut pos, 1024, 1, 16 * 1024, [0; 4]));
+        assert_eq!(w.stats.get(st::UP_BYTES) - u0, 1024, "partial TCP frame must charge only received 1 KiB");
+        // Deliver another 512 B continuation slice before client disconnects.
+        w.scratch.as_mut_slice()[..512].fill(0x66);
+        w.process_ws_scratch(ci, 0, 512);
+        assert_eq!(w.stats.get(st::UP_BYTES) - u0, 1536, "continuation slice must charge exact received 512 B");
+        assert!(matches!(w.conns[ci as usize].cursor, ParseCursor::InData { rem, .. } if rem == 16 * 1024 - 1536));
+        w.conns[ci as usize].cursor = ParseCursor::FrameHdr;
+        w.flush_all_staged();
+        assert_eq!(w.stats.get(st::UP_BYTES) - u0, 1536);
+
+        // 2. 3-byte UDP roundtrip -> UP_BYTES += 3, DOWN_BYTES += 3.
+        let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        echo.set_nonblocking(true).unwrap();
+        let echo_sa = echo.local_addr().unwrap();
+        let (usi, usg) = w.open_stream(ci, 2, STREAM_UDP, echo_sa.port()).unwrap();
+        w.udp_open(usi, usg, echo_sa);
+        let u1 = w.stats.get(st::UP_BYTES);
+        let d1 = w.stats.get(st::DOWN_BYTES);
+        w.scratch.as_mut_slice()[..3].copy_from_slice(b"abc");
+        let mut pos = 0usize;
+        assert!(!w.dispatch_data_frame(ci, &mut pos, 3, 2, 3, [0; 4]));
+        w.flush_all_staged();
+        assert_eq!(w.stats.get(st::UP_BYTES) - u1, 3, "UDP 3 B upload must charge UP_BYTES");
+        let mut rbuf = [0u8; 64];
+        let (n, from) = echo.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"abc");
+        echo.send_to(&rbuf[..n], from).unwrap();
+        w.udp_read(usi, usg);
+        assert_eq!(w.stats.get(st::DOWN_BYTES) - d1, 3, "UDP 3 B download must charge DOWN_BYTES");
+
+        // 3. Coalesced UDP batch (5 + 7 + 11 = 23 B) while Resolving + replay on udp_open -> charged ONCE.
+        let (usi2, usg2) = w.open_stream(ci, 3, STREAM_UDP, echo_sa.port()).unwrap();
+        let u2 = w.stats.get(st::UP_BYTES);
+        w.scratch.as_mut_slice()[0..23].copy_from_slice(b"12345abcdefg0123456789!");
+        let mut pos = 0usize;
+        assert!(!w.dispatch_data_frame(ci, &mut pos, 23, 3, 5, [0; 4]));
+        assert!(!w.dispatch_data_frame(ci, &mut pos, 23, 3, 7, [0; 4]));
+        assert!(!w.dispatch_data_frame(ci, &mut pos, 23, 3, 11, [0; 4]));
+        w.flush_all_staged();
+        assert_eq!(w.stats.get(st::UP_BYTES) - u2, 23, "resolving UDP batch must charge 23 B once");
+        w.udp_open(usi2, usg2, echo_sa);
+        assert_eq!(w.stats.get(st::UP_BYTES) - u2, 23, "udp_open replay must NOT double-count UP_BYTES");
+
+        // 4. Split UDP packet across two reads (10 + 14 = 24 B) -> charged once when reassembled.
+        let u3 = w.stats.get(st::UP_BYTES);
+        w.scratch.as_mut_slice()[..10].fill(b'X');
+        let mut pos = 0usize;
+        assert!(w.dispatch_data_frame(ci, &mut pos, 10, 2, 24, [0; 4]));
+        assert_eq!(w.stats.get(st::UP_BYTES) - u3, 0);
+        w.scratch.as_mut_slice()[..14].fill(b'Y');
+        w.process_ws_scratch(ci, 0, 14);
+        assert_eq!(w.stats.get(st::UP_BYTES) - u3, 24, "split UDP datagram must charge 24 B once");
+
+        // 5. Fragmented WS UDP packet (via handle_wisp_ctrl) -> charged once.
+        let u4 = w.stats.get(st::UP_BYTES);
+        let mut pkt = vec![PKT_DATA];
+        pkt.extend_from_slice(&2u32.to_le_bytes());
+        pkt.extend_from_slice(b"frag-udp");
+        w.handle_wisp_ctrl(ci, &pkt);
+        assert_eq!(w.stats.get(st::UP_BYTES) - u4, 8);
+
+        let _ = tsi;
+        w.shutdown_all();
+        for fd in [tgt_peer, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p1e_upstream_fail_counts_exhausted_proxy_timeouts_not_target_refusals() {
+        let (proxy_lfd, proxy_sa) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 8).unwrap();
+        let (mut w, lfd) = test_worker();
+        let up = Arc::new(upstream::parse_url(&format!("socks5://127.0.0.1:{}", proxy_sa.port())).unwrap());
+        let p_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        up.addrs.publish(Ok(vec![p_ip, p_ip]), 1);
+        w.attach_m5b(None, Some(Arc::clone(&up))).unwrap();
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+
+        // 1. Final SOCKS greeting timeout (proxy_side=true, retries exhausted) -> fail_count increments by 1.
+        let (si1, sg1) = w.open_stream(ci, 1, STREAM_TCP, 80).unwrap();
+        w.now_ms = 1_000;
+        let mut pc1 = PendingConnect::resolving(si1, sg1, 80, (NIL, 0));
+        pc1.push("198.51.100.1:80".parse().unwrap());
+        pc1.deadline_ms = 11_000;
+        let pa1 = w.proxy_list();
+        pc1.proxy = Some(Box::new(ProxyHs::new(None, pa1)));
+        w.streams[si1 as usize].pending_idx = w.alloc_pending(pc1);
+        w.upstream_dial_proxy(si1, sg1);
+        let pi1 = w.streams[si1 as usize].pending_idx as usize;
+        w.pending_connects[pi1].as_mut().unwrap().proxy.as_mut().unwrap().step = ProxyStep::SocksMethod;
+        w.pending_connects[pi1].as_mut().unwrap().proxy.as_mut().unwrap().proxy_idx = 1; // last proxy IP
+        w.now_ms = 5_000;
+        w.connect_failed(si1, sg1, CLOSE_TIMEOUT);
+        assert!(!w.stream_alive(si1, sg1));
+        assert_eq!(up.fail_count.load(Ordering::Relaxed), 1, "exhausted SOCKS greeting timeout must increment upstream_fail");
+
+        // 2. Successful failover after first proxy timeout -> fail_count unchanged, ok_count increments.
+        let (si2, sg2) = w.open_stream(ci, 2, STREAM_TCP, 80).unwrap();
+        w.now_ms = 6_000;
+        let mut pc2 = PendingConnect::resolving(si2, sg2, 80, (NIL, 0));
+        pc2.push("198.51.100.1:80".parse().unwrap());
+        pc2.deadline_ms = 16_000;
+        let pa2 = w.proxy_list();
+        pc2.proxy = Some(Box::new(ProxyHs::new(None, pa2)));
+        w.streams[si2 as usize].pending_idx = w.alloc_pending(pc2);
+        w.upstream_dial_proxy(si2, sg2);
+        let pi2 = w.streams[si2 as usize].pending_idx as usize;
+        w.pending_connects[pi2].as_mut().unwrap().proxy.as_mut().unwrap().step = ProxyStep::SocksMethod;
+        w.connect_failed(si2, sg2, CLOSE_TIMEOUT);
+        assert!(w.stream_alive(si2, sg2), "must fail over to second proxy");
+        assert_eq!(up.fail_count.load(Ordering::Relaxed), 1, "retried failover must not increment upstream_fail");
+        up.note_ok();
+        w.promote_connected(si2);
+        assert_eq!(up.ok_count.load(Ordering::Relaxed), 1);
+
+        // 3. Explicit target refusal (proxy_side=false, retry=true exhausted) -> fail_count unchanged.
+        let (si3, sg3) = w.open_stream(ci, 3, STREAM_TCP, 80).unwrap();
+        let mut pc3 = PendingConnect::resolving(si3, sg3, 80, (NIL, 0));
+        pc3.push("198.51.100.1:80".parse().unwrap());
+        pc3.deadline_ms = 16_000;
+        let pa3 = w.proxy_list();
+        pc3.proxy = Some(Box::new(ProxyHs::new(None, pa3)));
+        w.streams[si3 as usize].pending_idx = w.alloc_pending(pc3);
+        w.upstream_dial_proxy(si3, sg3);
+        let pi3 = w.streams[si3 as usize].pending_idx as usize;
+        w.pending_connects[pi3].as_mut().unwrap().proxy.as_mut().unwrap().step = ProxyStep::SocksReply;
+        w.upstream_fail(si3, sg3, crate::proto::wisp::CLOSE_REFUSED, true, false);
+        assert!(!w.stream_alive(si3, sg3));
+        assert_eq!(up.fail_count.load(Ordering::Relaxed), 1, "target refusal must remain excluded from upstream_fail");
+
+        // 4. Timeout while waiting on SOCKS/HTTP CONNECT reply (proxy dialing dead target) must NOT increment fail_count.
+        for (sid, reply_step) in [(4u32, ProxyStep::SocksReply), (5u32, ProxyStep::HttpReply)] {
+            let (s4, g4) = w.open_stream(ci, sid, STREAM_TCP, 80).unwrap();
+            let mut pc4 = PendingConnect::resolving(s4, g4, 80, (NIL, 0));
+            pc4.push("198.51.100.1:80".parse().unwrap());
+            pc4.deadline_ms = 16_000;
+            let pa4 = w.proxy_list();
+            pc4.proxy = Some(Box::new(ProxyHs::new(None, pa4)));
+            w.streams[s4 as usize].pending_idx = w.alloc_pending(pc4);
+            w.upstream_dial_proxy(s4, g4);
+            let pi4 = w.streams[s4 as usize].pending_idx as usize;
+            let hs4 = w.pending_connects[pi4].as_mut().unwrap().proxy.as_mut().unwrap();
+            hs4.step = reply_step;
+            hs4.proxy_idx = 1; // last proxy IP -> retries exhausted
+            w.connect_failed(s4, g4, CLOSE_TIMEOUT);
+            assert!(!w.stream_alive(s4, g4));
+            assert_eq!(up.fail_count.load(Ordering::Relaxed), 1, "{reply_step:?} timeout must not blame proxy");
+        }
+
+        w.shutdown_all();
+        for fd in [proxy_lfd, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p1f_pre_dns_udp_try_push_two_boundaries_and_pool_exhaustion() {
+        let mut cfg = Config { workers: 1, allow_loopback: true, block_pool_cap_blocks: 2, ..Default::default() };
+        cfg.pend_worker_cap = 2 * BLOCK_SIZE;
+        let limits = Arc::new(Limits::new(&cfg, 256));
+        let eng = TestEngine::new().unwrap();
+        let accept = Arc::new(AcceptCoordinator::new(vec![eng.waker()], 10));
+        let (lfd, _) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 4).unwrap();
+        let mut w = Worker::new(0, eng, Arc::new(cfg), limits, Arc::new(WorkerControl::new()), accept, Arc::new(AtomicBool::new(false)), lfd).unwrap();
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+
+        // 1. Ordering + empty datagram + exact 16 KiB boundary (16384 accepted, 16385 ignored).
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let rx_sa = rx.local_addr().unwrap();
+        let (si, sg) = w.open_stream(ci, 1, STREAM_UDP, rx_sa.port()).unwrap();
+        w.scratch.as_mut_slice()[0..3].copy_from_slice(b"one");
+        w.scratch.as_mut_slice()[3..6].copy_from_slice(b"two");
+        w.stage_upload(si, sg, 0, 3);
+        w.stage_upload(si, sg, 3, 6);
+        w.flush_all_staged(); // 2 + 3 + 2 + 3 = 10 B in pend
+        w.udp_send(si, Src::Bytes(&[])); // +2 = 12 B in pend
+        assert_eq!(w.streams[si as usize].pend_len(), 12);
+        // Fill exact 16 KiB boundary: remaining = 16384 - 12 = 16372 = 2 + 16370.
+        let exact = vec![0x7au8; 16370];
+        w.udp_send(si, Src::Bytes(&exact));
+        assert_eq!(w.streams[si as usize].pend_len(), 16 * 1024);
+        // 1 more byte exceeds 16 KiB -> ignored cleanly.
+        w.udp_send(si, Src::Bytes(&[]));
+        assert_eq!(w.streams[si as usize].pend_len(), 16 * 1024);
+        w.udp_open(si, sg, rx_sa);
+        let mut got = Vec::new();
+        let mut buf = [0u8; 20_000];
+        while let Ok(n) = rx.recv(&mut buf) { got.push(buf[..n].to_vec()); }
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], b"one");
+        assert_eq!(got[1], b"two");
+        assert_eq!(got[2], b"");
+        assert_eq!(got[3].len(), 16370);
+
+        // 2. Pool exhaustion leaves pend intact (atomic try_push_two never writes partial 2 B length prefix).
+        let (si2, _sg2) = w.open_stream(ci, 2, STREAM_UDP, rx_sa.port()).unwrap();
+        let mut held = Vec::new();
+        while let Some(b) = w.pool.alloc() { held.push(b); }
+        w.udp_send(si2, Src::Bytes(b"blocked"));
+        assert_eq!(w.streams[si2 as usize].pend_len(), 0, "pool exhaustion must not leave partial 2-byte header in pend");
+        for b in held { w.pool.release(b); }
+
+        w.shutdown_all();
+        for fd in [cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn v201_p2_rfc8305_addr_hint_cache_lifecycle() {
+        let mut cfg = Config { workers: 1, allow_loopback: true, ..Default::default() };
+        cfg.policy.allow_loopback = true;
+        cfg.policy.allow_private = true;
+        let limits = Arc::new(Limits::new(&cfg, 256));
+        let eng = TestEngine::new().unwrap();
+        let accept = Arc::new(AcceptCoordinator::new(vec![eng.waker()], 10));
+        let (lfd, _) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 4).unwrap();
+        let mut w = Worker::new(0, eng, Arc::new(cfg), limits, Arc::new(WorkerControl::new()), accept, Arc::new(AtomicBool::new(false)), lfd).unwrap();
+        let (ci, cg, cli_peer) = attach_ws_conn(&mut w, false);
+
+        // Bind a real IPv4 listener on 127.0.0.1 so attempt 2 (IPv4) connects cleanly.
+        let (tgt_lfd, tgt_sa) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 8).unwrap();
+        let port = tgt_sa.port();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let host = "dual.example";
+        let h = w.hash_host(host);
+        w.now_ms = 1_000;
+
+        // 0. Non-timeout refusal on IPv6 followed by IPv4 success must NOT record a hint (had_timeout == false).
+        let (s0, g0) = w.open_stream(ci, 90, STREAM_TCP, port).unwrap();
+        let mut pc0 = PendingConnect::resolving(s0, g0, port, (NIL, 0));
+        pc0.host_hash = Some(h);
+        pc0.push(SocketAddr::new(v6, port));
+        pc0.push(SocketAddr::new(v4, port));
+        pc0.addr_next = 2;
+        pc0.had_timeout = false;
+        pc0.dns_exp_ms = 6_000;
+        w.streams[s0 as usize].pending_idx = w.alloc_pending(pc0);
+        w.promote_connected(s0);
+        assert_eq!(w.addr_hints.get((ci, cg, h, port), 1_000), None, "fallback without timeout must not record hint");
+
+        // 1. First stream: IPv6-first (RFC 8305), IPv6 times out -> fallback IPv4 connects -> hint recorded!
+        let (s1, g1) = w.open_stream(ci, 1, STREAM_TCP, port).unwrap();
+        w.streams[s1 as usize].set_flag(sflags::FALLBACK);
+        let mut pc1 = PendingConnect::resolving(s1, g1, port, (NIL, 0));
+        pc1.host_hash = Some(h);
+        w.streams[s1 as usize].pending_idx = w.alloc_pending(pc1);
+        w.dns_deliver(s1, g1, [v6, v4].into_iter(), 6_000, true);
+        let pi1 = w.streams[s1 as usize].pending_idx;
+        if pi1 != NIL {
+            let p = w.pending_connects[pi1 as usize].as_ref().unwrap();
+            if p.addr_next == 1 {
+                assert_eq!(p.addrs[0].unwrap().ip(), v6);
+                w.now_ms = 1_500;
+                w.connect_failed(s1, g1, CLOSE_TIMEOUT);
+                if w.streams[s1 as usize].state == StreamState::Connecting {
+                    w.promote_connected(s1);
+                }
+            }
+        }
+        if w.addr_hints.get((ci, cg, h, port), 1_500).is_none() {
+            // Host had no IPv6 route -> ENETUNREACH fell back synchronously without timeout; test explicit timeout path.
+            let (sx, gx) = w.open_stream(ci, 99, STREAM_TCP, port).unwrap();
+            let mut pcx = PendingConnect::resolving(sx, gx, port, (NIL, 0));
+            pcx.host_hash = Some(h);
+            pcx.push(SocketAddr::new(v6, port));
+            pcx.push(SocketAddr::new(v4, port));
+            pcx.addr_next = 1;
+            pcx.dns_exp_ms = 6_000;
+            w.streams[sx as usize].pending_idx = w.alloc_pending(pcx);
+            w.streams[sx as usize].state = StreamState::Connecting;
+            w.streams[sx as usize].set_flag(sflags::FALLBACK);
+            w.now_ms = 1_500;
+            w.connect_failed(sx, gx, CLOSE_TIMEOUT);
+            if w.streams[sx as usize].state == StreamState::Connecting {
+                w.promote_connected(sx);
+            }
+        }
+        assert_eq!(w.addr_hints.get((ci, cg, h, port), 1_500), Some(v4), "IPv4 fallback after timeout must be cached");
+
+        // 2. Repeat stream on same conn/host/port: IPv4 promoted to addrs[0], IPv6 kept as fallback at addrs[1].
+        let (s2, g2) = w.open_stream(ci, 2, STREAM_TCP, port).unwrap();
+        w.streams[s2 as usize].set_flag(sflags::FALLBACK);
+        let mut pc2 = PendingConnect::resolving(s2, g2, port, (NIL, 0));
+        pc2.host_hash = Some(h);
+        w.streams[s2 as usize].pending_idx = w.alloc_pending(pc2);
+        w.now_ms = 1_600;
+        // Deliver with upstream=None, check promotion order before advance_dial consumes addrs[0].
+        // Keep state Open temporarily? No, inspect pc2 right after dns_deliver if Connecting, or verify instant connect!
+        w.dns_deliver(s2, g2, [v6, v4].into_iter(), 6_000, true);
+        if w.streams[s2 as usize].state == StreamState::Connecting {
+            let pi2 = w.streams[s2 as usize].pending_idx as usize;
+            let p2 = w.pending_connects[pi2].as_ref().unwrap();
+            assert_eq!(p2.addrs[0].unwrap().ip(), v4, "hinted IPv4 must be promoted to index 0");
+            assert_eq!(p2.addrs[1].unwrap().ip(), v6, "IPv6 fallback must be preserved at index 1");
+            assert!(p2.used_hint);
+            // 3. Health reversal: promoted addrs[0] times out -> hint immediately evicted!
+            w.now_ms = 2_100;
+            w.connect_failed(s2, g2, CLOSE_TIMEOUT);
+            assert_eq!(w.addr_hints.get((ci, cg, h, port), 2_100), None, "health reversal timeout on addrs[0] must evict hint");
+        } else {
+            // Instant loopback connect succeeded on IPv4 (skipping IPv6 completely!).
+            assert_eq!(w.streams[s2 as usize].state, StreamState::Open);
+            assert!(w.streams[s2 as usize].has_flag(sflags::IS_V4), "repeat connect must skip IPv6 and connect IPv4 directly");
+            // Explicitly test health reversal eviction on addrs[0] timeout.
+            let (s3, g3) = w.open_stream(ci, 3, STREAM_TCP, port).unwrap();
+            w.streams[s3 as usize].set_flag(sflags::FALLBACK);
+            let mut pc3 = PendingConnect::resolving(s3, g3, port, (NIL, 0));
+            pc3.host_hash = Some(h);
+            pc3.push(SocketAddr::new(v4, port));
+            pc3.push(SocketAddr::new(v6, port));
+            pc3.addr_next = 1;
+            pc3.used_hint = true;
+            w.streams[s3 as usize].pending_idx = w.alloc_pending(pc3);
+            w.streams[s3 as usize].state = StreamState::Connecting;
+            w.connect_failed(s3, g3, CLOSE_TIMEOUT);
+            assert_eq!(w.addr_hints.get((ci, cg, h, port), 2_100), None, "health reversal timeout on addrs[0] must evict hint");
+        }
+
+        // 4. DNS TTL expiry (min(now+10_000, dns_exp_ms)) & 10 s cap expiry.
+        w.addr_hints.put((ci, cg, h, port), v4, (2_000 + ADDR_HINT_TTL_MS).min(4_000), 2_000);
+        assert_eq!(w.addr_hints.get((ci, cg, h, port), 3_999), Some(v4));
+        assert_eq!(w.addr_hints.get((ci, cg, h, port), 4_000), None, "hint must expire at dns_exp_ms");
+        w.addr_hints.put((ci, cg, h, port), v4, (2_000 + ADDR_HINT_TTL_MS).min(60_000), 2_000);
+        assert_eq!(w.addr_hints.get((ci, cg, h, port), 12_000), None, "hint must expire at 10 s cap");
+
+        // 5. Reconnect (new conn_gen) must not reuse prior connection's hint.
+        w.addr_hints.put((ci, cg, h, port), v4, 50_000, 2_000);
+        w.close_client(ci);
+        let (ci2, cg2, cli_peer2) = attach_ws_conn(&mut w, false);
+        assert_ne!((ci, cg), (ci2, cg2));
+        assert_eq!(w.addr_hints.get((ci2, cg2, h, port), 2_100), None, "reconnected WS must not inherit old hint");
+
+        // 6. Policy block respected: hint not in post-policy pc.addrs is never injected and is evicted.
+        let mut cfg_blk = Config { workers: 1, allow_loopback: true, ..Default::default() };
+        cfg_blk.policy.allow_loopback = true;
+        cfg_blk.policy.block_dests.push(crate::policy::Cidr::parse("127.0.0.1/32").unwrap());
+        let lim_blk = Arc::new(Limits::new(&cfg_blk, 256));
+        let eng2 = TestEngine::new().unwrap();
+        let acc2 = Arc::new(AcceptCoordinator::new(vec![eng2.waker()], 10));
+        let (lfd2, _) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 4).unwrap();
+        let mut w2 = Worker::new(0, eng2, Arc::new(cfg_blk), lim_blk, Arc::new(WorkerControl::new()), acc2, Arc::new(AtomicBool::new(false)), lfd2).unwrap();
+        let (cb, gb, clib) = attach_ws_conn(&mut w2, false);
+        let hb = w2.hash_host(host);
+        w2.now_ms = 2_000;
+        w2.addr_hints.put((cb, gb, hb, port), v4, 12_000, 2_000);
+        let (sb, gsb) = w2.open_stream(cb, 1, STREAM_TCP, port).unwrap();
+        let mut pcb = PendingConnect::resolving(sb, gsb, port, (NIL, 0));
+        pcb.host_hash = Some(hb);
+        w2.streams[sb as usize].pending_idx = w2.alloc_pending(pcb);
+        // Only v4 is delivered, policy blocks v4 -> stream closes 0x48, hint NOT dialed and evicted!
+        w2.dns_deliver(sb, gsb, [v4].into_iter(), 12_000, true);
+        assert!(!w2.stream_alive(sb, gsb), "policy-blocked hinted IP must still be refused");
+        assert_eq!(w2.addr_hints.get((cb, gb, hb, port), 2_000), None, "blocked/missing hint must be evicted");
+
+        // 7. Local CLOSE_THROTTLED must not evict a valid hint; tail re-interleaves after promotion.
+        w2.addr_hints.put((cb, gb, hb, port), v4, 20_000, 2_000);
+        let (st, gst) = w2.open_stream(cb, 2, STREAM_TCP, port).unwrap();
+        let mut pct = PendingConnect::resolving(st, gst, port, (NIL, 0));
+        pct.host_hash = Some(hb);
+        pct.push(SocketAddr::new(v4, port));
+        pct.addr_next = 1;
+        pct.used_hint = true;
+        w2.streams[st as usize].pending_idx = w2.alloc_pending(pct);
+        w2.streams[st as usize].state = StreamState::Connecting;
+        w2.connect_failed(st, gst, CLOSE_THROTTLED);
+        assert_eq!(w2.addr_hints.get((cb, gb, hb, port), 2_000), Some(v4), "CLOSE_THROTTLED must not evict valid hint");
+
+        // 8. LRU cap bounded at ADDR_HINT_CAP (64) and UDP excluded.
+        for k in 0..(ADDR_HINT_CAP as u64 + 16) {
+            w2.addr_hints.put((cb, gb, k, 443), v4, 20_000, 2_000);
+        }
+        assert_eq!(w2.addr_hints.0.len(), ADDR_HINT_CAP);
+        assert_eq!(w2.addr_hints.get((cb, gb, 0, 443), 2_000), None, "oldest LRU entry must be evicted");
+        assert_eq!(w2.addr_hints.get((cb, gb, ADDR_HINT_CAP as u64 + 15, 443), 2_000), Some(v4));
+
+        w2.shutdown_all();
+        w.shutdown_all();
+        for fd in [tgt_lfd, cli_peer, cli_peer2, clib, lfd, lfd2] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn t2_down_pace_budget_gating_backoff_and_cleanup() {
+        // 1. Exact BDP + 2 TLS records rounded up to record boundary + 2 KiB framing.
+        let stride = 16_406usize;
+        assert_eq!(down_pace_budget_bytes(500_000, 25_000, stride, false), 3 * stride + 2048);
+        assert_eq!(down_pace_budget_bytes(500_000, 65_000, stride, false), 4 * stride + 2048);
+        assert!(down_pace_budget_bytes(500_000, 25_000, stride, true) <= 256 * 1024);
+        assert_eq!(down_pace_win_ms(25_000), 60);
+        assert_eq!(down_pace_win_ms(65_000), 130);
+
+        // 2. Activation scope + parked_bulk gating on sibling reply flush + sweep.
+        let (mut w, lfd) = test_worker();
+        let (ci, cg, cli_peer) = attach_ws_conn(&mut w, false);
+        assert!(!w.down_pace_eligible(ci), "plain ws:// must not be eligible");
+        w.conns[ci as usize].set_flag(cflags::TLS);
+        let (si1, sg1, tgt1) = attach_bulk_stream(&mut w, ci, 1);
+        assert!(!w.down_pace_eligible(ci), "solo wss:// stream must not be eligible");
+        let (si2, sg2, tgt2) = attach_bulk_stream(&mut w, ci, 2);
+        assert!(w.down_pace_eligible(ci), "direct multiplexed wss:// must be eligible");
+        w.conns[ci as usize].xflags |= xflags::IS_UNIX;
+        assert!(!w.down_pace_eligible(ci), "IS_UNIX must bypass");
+        w.conns[ci as usize].xflags &= !xflags::IS_UNIX;
+        w.conns[ci as usize].xflags |= xflags::BEHIND_PROXY;
+        assert!(!w.down_pace_eligible(ci), "BEHIND_PROXY must bypass");
+        w.conns[ci as usize].xflags &= !xflags::BEHIND_PROXY;
+
+        // Latch slow pacing + DP_BLOCKED with a parked bulk stream and verify sweep / flush_client_out_slow
+        // do NOT spuriously release parked_bulk while blocked.
+        let wi = w.ensure_conn_wan(ci);
+        w.park_stream(si1, true);
+        w.now_ms = 1_000;
+        {
+            let cw = w.conn_wan[wi as usize].as_mut().unwrap();
+            cw.dp_slow_hits = 2;
+            cw.dp_rate = 500_000;
+            cw.dp_rtt_us = 25_000;
+            cw.dp_flags = DP_BLOCKED;
+            cw.dp_backoff_ms = 10;
+            cw.dp_timer = w.timers.schedule(1_010, TimerEntry { kind: TimerKind::DownPace, idx: ci, gen: cg });
+        }
+        assert!(w.down_paced_blocked(ci));
+        w.run_periodic_sweep();
+        assert_eq!(w.streams[si1 as usize].park, Park::Parked, "sweep must not wake down_paced_blocked bulk stream");
+        assert!(w.ready_streams.is_empty());
+
+        // Closing sibling stream drops stream_count 2 -> 1: grace window keeps pacing for ephemeral siblings,
+        // then timer expiry after DP_MUX_GRACE_MS unblocks and cancels timer cleanly.
+        w.conns[ci as usize].set_flag(cflags::DOWN_ACTIVE);
+        w.close_stream(si2, sg2, None);
+        assert!(w.down_pace_eligible(ci), "1s mux grace keeps pacing across ephemeral sibling gaps");
+        w.now_ms = 1_000 + DP_MUX_GRACE_MS + 10;
+        assert!(!w.down_pace_eligible(ci), "grace must expire when connection returns to solo");
+        w.run_timers();
+        assert!(!w.down_paced_blocked(ci), "solo fallback after grace must clear DP_BLOCKED");
+        assert_eq!(w.timers.len(), 0, "solo fallback must cancel DownPace timer");
+        assert_eq!(w.streams[si1 as usize].park, Park::Released);
+
+        // Re-attach sibling, re-arm timer, and verify mark_behind_proxy + close_client cancel timers cleanly.
+        let (si3, _sg3, tgt3) = attach_bulk_stream(&mut w, ci, 3);
+        w.streams[si1 as usize].park = Park::Run;
+        w.park_stream(si1, true);
+        {
+            let cw = w.conn_wan[wi as usize].as_mut().unwrap();
+            cw.dp_flags = DP_BLOCKED;
+            cw.dp_timer = w.timers.schedule(2_010, TimerEntry { kind: TimerKind::DownPace, idx: ci, gen: cg });
+        }
+        w.mark_behind_proxy(ci, false);
+        assert!(!w.down_paced_blocked(ci));
+        assert_eq!(w.timers.len(), 0, "mark_behind_proxy must cancel DownPace timer");
+        assert!(w.stream_alive(si1, sg1));
+        assert_eq!(w.conns[ci as usize].stream_count, 2);
+
+        // Re-arm timer and close_client -> zero zombie timers left in TimerWheel.
+        {
+            let cw = w.conn_wan[wi as usize].as_mut().unwrap();
+            cw.dp_flags = DP_BLOCKED;
+            cw.dp_timer = w.timers.schedule(3_010, TimerEntry { kind: TimerKind::DownPace, idx: ci, gen: cg });
+        }
+        assert_eq!(w.timers.len(), 1);
+        w.close_client(ci);
+        assert_eq!(w.timers.len(), 0, "close_client must cancel DownPace timer");
+
+        let _ = si3;
+        w.shutdown_all();
+        for fd in [tgt1, tgt2, tgt3, cli_peer, lfd] { sock::close_raw_fd(fd); }
+    }
+
+    #[test]
+    fn t2_dp_step_state_machine_matrix() {
+        let mk = |acked: u64, min_rtt: u32, rtt: u32, cwnd: u32, ssthresh: u32, app_lim: bool| Some(sock::TcpInfo {
+            bytes_acked: acked, min_rtt_us: min_rtt, rtt_us: rtt, snd_cwnd: cwnd, snd_ssthresh: ssthresh, app_limited: app_lim,
+            ..Default::default()
+        });
+        let stride = 16_406usize;
+
+        // 1. T1(a): High-RTT slow start (150 ms & 320 ms, cwnd < ssthresh, rtt ≈ min_rtt) must NEVER false-latch.
+        let mut w = ConnWan::default();
+        assert!(!dp_step(&mut w, 1_000, 64 * 1024, mk(1, 150_000, 150_500, 10, u32::MAX, false)));
+        assert!(dp_step(&mut w, 1_300, 64 * 1024, mk(45_000, 150_000, 151_000, 20, u32::MAX, false)));
+        assert_eq!(w.dp_slow_hits, 0, "slow start window 1 at 150ms RTT must not count as slow");
+        assert!(dp_step(&mut w, 1_600, 64 * 1024, mk(220_000, 150_000, 152_000, 40, u32::MAX, false)));
+        assert_eq!(w.dp_slow_hits, 0, "slow start window 2 at 150ms RTT must not latch");
+
+        // 2. T1(a): Standing queue on 4 Mb/s / 150 ms DOES latch cleanly in 2 windows.
+        let mut w2 = ConnWan::default();
+        dp_step(&mut w2, 1_000, 64 * 1024, mk(1, 150_000, 220_000, 10, u32::MAX, false));
+        dp_step(&mut w2, 1_300, 64 * 1024, mk(150_001, 150_000, 240_000, 20, u32::MAX, false));
+        assert_eq!(w2.dp_slow_hits, 1);
+        dp_step(&mut w2, 1_600, 64 * 1024, mk(300_001, 150_000, 240_000, 20, u32::MAX, false));
+        assert_eq!(w2.dp_slow_hits, 2);
+        assert_eq!(w2.dp_rate, 500_000);
+
+        // 3. M1: Latched + app-limited (outq <= 32 KiB or app_limited=true) must NOT drag dp_rate down.
+        let saved_rate = w2.dp_rate;
+        dp_step(&mut w2, 1_900, 16 * 1024, mk(315_001, 150_000, 155_000, 20, 10, false));
+        assert_eq!(w2.dp_rate, saved_rate, "outq <= 32 KiB must not drag dp_rate down");
+        dp_step(&mut w2, 2_200, 64 * 1024, mk(325_001, 150_000, 160_000, 20, 10, true));
+        assert_eq!(w2.dp_rate, saved_rate, "app_limited=true must not drag dp_rate down");
+
+        // 4. T1(b): At 320 ms & 600 ms RTT, probe budget scales with RTT and exceeds 850 KB/s * RTT so exit is reachable!
+        let b320 = down_pace_budget_bytes(500_000, 320_000, stride, true);
+        assert!(b320 as u64 * 1000 / 320 > DP_SLOW_RATE, "320ms probe budget {b320} must allow >850 KB/s exit");
+        let b600 = down_pace_budget_bytes(500_000, 600_000, stride, true);
+        assert!(b600 as u64 * 1000 / 600 > DP_SLOW_RATE, "600ms probe budget {b600} must allow >850 KB/s exit");
+        // Probe fires after DP_PROBE_INTERVAL_MS and unlatches on fast ACK sample.
+        dp_step(&mut w2, 3_700, 64 * 1024, mk(475_001, 320_000, 340_000, 20, 10, false));
+        assert_ne!(w2.dp_flags & DP_PROBING, 0, "periodic recovery probe must arm after 2s");
+        dp_step(&mut w2, 4_340, 64 * 1024, mk(1_275_001, 320_000, 325_000, 60, 10, false));
+        assert_eq!(w2.dp_slow_hits, 0, "fast probe sample at 320ms RTT must unlatch");
+        assert_eq!(w2.dp_flags & DP_PROBING, 0);
+
+        // 5. M2: Stale window resets latch unconditionally even if outq > 32 KiB.
+        w2.dp_slow_hits = 2; w2.dp_rate = 400_000; w2.dp_win_ms = 5_000; w2.dp_rtt_us = 25_000;
+        assert!(!dp_step(&mut w2, 10_000, 64 * 1024, mk(2_000_000, 25_000, 25_000, 20, 10, false)));
+        assert_eq!(w2.dp_slow_hits, 0, "stale window must unconditionally reset latch");
+        assert_eq!(w2.dp_rate, 0);
+
+        // 6. Zero-window stall (delta == 0) never bumps slow_hits and never triggers DP_PROBING.
+        let mut w3 = ConnWan::default();
+        dp_step(&mut w3, 1_000, 64 * 1024, mk(10_000, 25_000, 80_000, 10, 5, false));
+        assert!(!dp_step(&mut w3, 1_080, 64 * 1024, mk(10_000, 25_000, 80_000, 10, 5, false)));
+        assert_eq!(w3.dp_slow_hits, 0);
+        w3.dp_slow_hits = 2; w3.dp_probe_ms = 1;
+        assert!(!dp_step(&mut w3, 4_000, 64 * 1024, mk(10_000, 25_000, 80_000, 10, 5, false)));
+        assert_eq!(w3.dp_flags & DP_PROBING, 0, "zero-delta stall must never arm recovery probe");
+
+        // 7. M5: Consecutive fast samples double the sampling window (60 -> 120 -> 240 -> 480 -> 960 ms).
+        let mut w4 = ConnWan::default();
+        dp_step(&mut w4, 1_000, 64 * 1024, mk(1, 25_000, 25_000, 40, 20, false));
+        assert_eq!(down_pace_eff_win_ms(&w4), 60);
+        dp_step(&mut w4, 1_060, 64 * 1024, mk(200_001, 25_000, 25_000, 40, 20, false));
+        assert_eq!(down_pace_eff_win_ms(&w4), 120);
+        dp_step(&mut w4, 1_180, 64 * 1024, mk(600_001, 25_000, 25_000, 40, 20, false));
+        assert_eq!(down_pace_eff_win_ms(&w4), 240);
+        dp_step(&mut w4, 1_420, 64 * 1024, mk(1_400_001, 25_000, 25_000, 40, 20, false));
+        assert_eq!(down_pace_eff_win_ms(&w4), 480);
+        dp_step(&mut w4, 1_900, 64 * 1024, mk(3_000_001, 25_000, 25_000, 40, 20, false));
+        assert_eq!(down_pace_eff_win_ms(&w4), 960);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v201_local_tls_rx_cap_gating_and_no_recycle() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::IntoRawFd;
+
+        fn tcp_pair() -> (RawFd, TcpStream) {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cli = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (srv, _) = l.accept().unwrap();
+            let fd = cli.into_raw_fd();
+            sock::set_nonblocking(fd).unwrap();
+            (fd, srv)
+        }
+
+        let (mut w, lfd) = test_worker();
+        let (ci, _cg, cli_peer) = attach_ws_conn(&mut w, false);
+        let mut peers = Vec::new();
+        let mut streams = Vec::new();
+        for sid in 1u32..=4 {
+            let (tfd, srv) = tcp_pair();
+            assert!(w.limits.fd_acquire(1));
+            let (si, sg) = w.open_stream(ci, sid, STREAM_TCP, 80).unwrap();
+            let sidx = w.sock_slots.len() as u32;
+            w.sock_slots.push(SockSlot::empty());
+            let tslot = Slot::new(SlotKind::Target, sidx, 1);
+            w.engine.register(tfd, tslot, Kind::Stream).unwrap();
+            w.sock_slots[sidx as usize].slot = tslot;
+            w.sock_slots[sidx as usize].owner = SockOwner::Stream { stream_idx: si, stream_gen: sg };
+            w.sock_slots[sidx as usize].target = Some(Target::new(tfd, tslot, false, None));
+            w.streams[si as usize].state = StreamState::Open;
+            w.streams[si as usize].sock_idx = sidx;
+            w.streams[si as usize].set_flag(sflags::HAS_WRITTEN);
+            peers.push(srv);
+            streams.push((si, sg));
+        }
+
+        // 0. Pure gate boundaries + direct Stream::recycle_eligible() exclusion (deterministic on every host).
+        assert!(!should_cap_local_tls_rx(0, [0, 128 * 1024, 0, 0, 0, 0]));
+        assert!(should_cap_local_tls_rx(1, [0, 384 * 1024, 0, 0, 0, 0]));
+        assert!(should_cap_local_tls_rx(250, [384 * 1024, 384 * 1024, 0, 0, 0, 0]));
+        assert!(!should_cap_local_tls_rx(251, [0, 128 * 1024, 0, 0, 0, 0]));
+        assert!(!should_cap_local_tls_rx(20, [384 * 1024 + 1, 128 * 1024, 0, 0, 0, 0]));
+        assert!(!should_cap_local_tls_rx(20, [0, 384 * 1024 + 1, 0, 0, 0, 0]));
+
+        // 1. Plain ws:// (!TLS) must NOT set LOCAL_RX_CAP even with 4 streams and a full read.
+        let payload = vec![0x41u8; 40 * 1024];
+        peers[0].write_all(&payload).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        w.read_target(streams[0].0, streams[0].1);
+        assert!(w.streams[streams[0].0 as usize].has_flag(sflags::BULK));
+        assert!(!w.streams[streams[0].0 as usize].has_flag(sflags::LOCAL_RX_CAP), "plain ws:// must skip LOCAL_RX_CAP");
+
+        // 2. Direct wss:// with >=4 streams on loopback transitions to BULK and locks 384 KiB SO_RCVBUF when host meets probe.
+        w.conns[ci as usize].set_flag(cflags::TLS);
+        w.conns[ci as usize].out.clear(&mut w.pool);
+        w.streams[streams[1].0 as usize].set_flag(sflags::IS_V4);
+        assert!(w.streams[streams[1].0 as usize].recycle_eligible(), "clean IPv4 stream must be recycle_eligible before cap");
+        peers[1].write_all(&payload).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let sidx1 = w.streams[streams[1].0 as usize].sock_idx as usize;
+        let fd1 = w.sock_slots[sidx1].target.as_ref().unwrap().fd();
+        let host_eligible = !w.limits.small_budget_caps()
+            && sock::tcp_info(fd1).zip(sock::so_meminfo(fd1)).is_some_and(|(t, m)| should_cap_local_tls_rx(t.min_rtt_us, m));
+        w.read_target(streams[1].0, streams[1].1);
+        assert!(w.streams[streams[1].0 as usize].has_flag(sflags::BULK));
+        if host_eligible {
+            assert!(w.streams[streams[1].0 as usize].has_flag(sflags::LOCAL_RX_CAP), "local multiplexed wss:// bulk must set LOCAL_RX_CAP");
+            let mi1 = sock::so_meminfo(fd1).unwrap();
+            assert!(mi1[1] <= 384 * 1024 + 8192, "expected ~384 KiB locked rcvbuf, got {}", mi1[1]);
+        }
+
+        // 3. Modified LOCAL_RX_CAP socket must fail recycle_eligible() directly (cannot enter pool on any engine).
+        w.streams[streams[1].0 as usize].set_flag(sflags::LOCAL_RX_CAP);
+        w.streams[streams[1].0 as usize].clear_flag(sflags::WROTE_SINCE_READ);
+        assert!(!w.streams[streams[1].0 as usize].recycle_eligible(), "LOCAL_RX_CAP stream must never be recycle_eligible");
+        w.release_stream_socket(streams[1].0, None, true);
+
+        w.shutdown_all();
+        for fd in [cli_peer, lfd] { sock::close_raw_fd(fd); }
     }
 }

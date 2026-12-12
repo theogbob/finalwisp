@@ -1,5 +1,53 @@
 # Changelog
 
+## v2.0.1
+
+Focused post-v2.0.0 release fixing verified edge-case reliability bugs, cutting light-load memory usage on high-core
+hosts, improving interactive latency during downloads, and unlocking encrypted download throughput on memory-bounded
+Linux VPSes.
+
+### Highlights
+
+- **ACK-aware `wss://` download pacing for responsive sibling streams:** Monitors client socket queue depth
+  (`SIOCOUTQ`) and acknowledged progress (`tcpi_bytes_acked`) on multiplexed direct TLS connections so bulk downloads do
+  not starve small interactive requests sharing the same connection. Cuts median sibling latency **3.4x-4.6x** on slow
+  and bursty links (`4-6 Mb/s`, `25-150 ms` RTT) while keeping bulk throughput within `0.3%` and staying neutral on fast
+  links (`8-50 Mb/s`) and behind reverse proxies.
+- **90% lower light-load RAM on high-core hosts (lazy `ScratchArena`):** Per-worker 2 MiB scratch buffers now use
+  `MADV_NOHUGEPAGE` and fault pages on demand rather than eagerly prefaulting 2 MiB transparent huge pages per thread,
+  cutting 64-worker idle and light-load peak memory by **86%-91%** (`~141-149 MiB -> 13-21 MiB`) with neutral bulk
+  throughput and unchanged conservative memory-budget accounting.
+- **Scaled auto `MSG_ZEROCOPY` for finite `RLIMIT_MEMLOCK` (`>= 16 MiB`):** Unprivileged Linux/Docker hosts with a
+  finite memlock limit of `16 MiB` or more now automatically scale per-worker TLS TX zero-copy slots instead of turning
+  zero-copy off (`+8.4%` to `+12.5%` on `virtio-net` at `16 MiB` memlock with zero copies and zero `ENOBUFS`; default
+  `8 MiB` hosts continue to stay safely off). Fixed `finalwisp_tls_zc_copied_total` to count individual copied sends
+  across coalesced errqueue completions.
+- **Local multiplexed `wss://` target RX buffer cap (`384 KiB`):** On direct non-upstream TLS connections with 4 or more
+  streams to fast local origins (`min_rtt_us <= 250`), caps target `SO_RCVBUF` at `384 KiB` on bulk transition (when
+  existing `SO_MEMINFO` buffers are still `<= 384 KiB`) and keeps capped sockets out of the recycle pool. Prevents Linux
+  TCP autotuning from triggering `tcp_mem` pressure stalls on 4-8 GiB VPSes (`+42%` to `+113%` on 100-stream encrypted
+  downloads across three tested hosts, neutral on high-RAM hosts and `wss://` browse).
+- **Bounded RFC 8305 §4 fallback address-success cache:** Remembers a working fallback IP per worker (64-entry LRU,
+  scoped to connection generation, host, port, and DNS TTL) after a connect timeout so repeated streams to a degraded
+  multi-IP domain avoid paying the timeout again (`~5x` faster session connects on a timed-out primary IP).
+
+### Fixes
+
+- **Mixed-size upload credit deadlock:** Fixed a credit stall when a client mixes large frames (e.g., 1 MiB) with small
+  frames on an empty target queue, including small `--mem-budget` multi-worker configurations where a single frame
+  exceeds the per-stream cap.
+- **High-slot sweep phase parity and held-`CLOSE` expiry:** Fixed periodic sweep phase parity that starved slow-target
+  probes above 4,096 connection slots, and decoupled held `CLOSE` (`pinggate`) expiry into a bounded per-worker list so
+  deadlines hold within 250 ms even at 32k-100k slots.
+- **Upstream proxy DNS refresh failover:** Snapshotted the active proxy IP list onto each in-flight proxy handshake so a
+  background DNS refresh cannot shift `proxy_idx` mid-failover.
+- **Metrics and failure counter accuracy:** Counted TCP `up_bytes` per written slice rather than once per queued frame,
+  added missing UDP `up_bytes` / `down_bytes` accounting, aligned `docs/logs-metrics.md` and `docs/troubleshooting.md`
+  with exact Prometheus metric names, counted `dns_fail` only when no usable address is returned, and scoped
+  `upstream_fail` away from target-side `CONNECT` reply timeouts.
+- **Hot-path hygiene:** Restricted WAN `TCP_INFO` polling to connections with active uploads, and removed a temporary
+  allocation on pre-DNS UDP datagram staging.
+
 ## v2.0.0
 
 A ground-up v2 rewrite focused on cutting codebase complexity (~16,000 production lines vs ~27,400 in v1.6.0),
