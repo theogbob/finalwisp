@@ -9499,9 +9499,12 @@ mod park_tests {
         assert!(continued >= 2 && w.round_down > 0, "the test needs visits that leave datagrams behind, inside one round");
         // The rest of the round runs, then the upload's turn and the handshake.
         for _ in 0..200_000 {
-            if w.deferred.is_empty() && !w.conns[up as usize].has_flag(cflags::IN_READY) { break; }
+            let mut rx = [0u8; 65536];
+            while matches!(sock::read_into(cli_peer, &mut rx), ReadOutcome::Bytes(_)) {}
+            if w.deferred.is_empty() && !w.conns[up as usize].has_flag(cflags::IN_READY) && queued(&w) == 0 { break; }
             w.engine.push_scripted(vec![]);
             w.step(Some(Duration::ZERO)).unwrap();
+            assert!(queued(&w) <= 1, "{} entries for one stream during drain", queued(&w));
         }
         assert!(w.deferred.is_empty() && !w.conns[up as usize].has_flag(cflags::IN_READY), "bulk or handshake starved");
         assert_eq!(queued(&w), 0);
@@ -12947,6 +12950,15 @@ mod park_tests {
         let tfd = w.sock_slots[w.streams[si as usize].sock_idx as usize].target.as_ref().unwrap().fd();
         let payload: Vec<u8> = (0..100_000).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
         let prefix = block_upload(&mut w, si, tfd, tgt, &payload);
+        // Keep tfd->tgt blocked (8 KiB) while letting tgt->tfd send 2 MiB cleanly without delayed-ACK stalling past 5 s.
+        unsafe {
+            let sz: libc::c_int = 65_536;
+            libc::setsockopt(tgt, libc::SOL_SOCKET, libc::SO_SNDBUF, (&sz as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            libc::setsockopt(tfd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&sz as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            let one: libc::c_int = 1;
+            libc::setsockopt(tgt, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            libc::setsockopt(tfd, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
         // The reply that came before the CLOSE was reported, and not read: the stream waited for the client.
         assert!(matches!(sock::send_flags(tgt, &[1; 1000], 0), Ok(Some(1000))));
         assert!(sock::poll_in(tfd, 1000));
