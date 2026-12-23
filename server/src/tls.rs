@@ -898,8 +898,11 @@ impl Handshake {
     /// Any post-Finished application ciphertext already read stays in `rbuf[..rlen]` for `finish()`.
     pub fn drive(&mut self, fd: RawFd) -> Drive {
         for _ in 0..READS_PER_STEP {
+            // TLS 1.3 after the client's Finished: only session tickets are left, and no client waits for them.
+            // They leave with the `101` (or on the kernel's own timer after about 200 ms).
+            let tickets = self.done && self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
             while self.sent < self.out.len() {
-                match sock::send_flags(fd, &self.out[self.sent..], 0) {
+                match sock::send_flags(fd, &self.out[self.sent..], if tickets { sock::MSG_MORE } else { 0 }) {
                     Ok(Some(n)) if n > 0 => self.sent += n,
                     _ if self.failed => return Drive::Fail,
                     Ok(None) => return Drive::WaitOut,

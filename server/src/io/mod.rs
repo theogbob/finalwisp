@@ -207,6 +207,8 @@ pub trait Engine: Sized {
         None
     }
     fn target_release(&mut self, t: Target, how: Release) -> Released;
+    /// Recycled sockets this engine may hold (`Limits::pool_cap`).
+    fn set_pool_cap(&mut self, _cap: usize) {}
     fn pool_len(&self) -> usize;
     fn pool_evict(&mut self, max: usize, idle_before_ms: u64) -> usize;
     fn pipe_get(&mut self) -> Option<Pipe>;

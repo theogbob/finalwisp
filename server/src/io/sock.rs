@@ -95,6 +95,14 @@ pub fn set_notsent_lowat(fd: RawFd, bytes: u32) -> io::Result<()> {
 }
 
 /// `true` on Linux where `SO_RCVLOWAT` silences readiness until `bytes` arrive (enables Tier C kernel-hold).
+/// Cap the kernel's send rate (B/s, 0 = no cap); TCP paces by itself then, whatever qdisc and congestion control are in use.
+pub fn set_max_pacing_rate(fd: RawFd, bytes_s: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    { setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_MAX_PACING_RATE, if bytes_s == 0 { -1 } else { bytes_s.min(u32::MAX as u64 - 1) as u32 as libc::c_int }) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (fd, bytes_s); Ok(()) }
+}
+
 pub const RCVLOWAT_SUPPORTED: bool = cfg!(target_os = "linux");
 
 /// Set `SO_RCVLOWAT` on Linux (BSD/macOS `soreceive` returns EWOULDBLOCK below lowat differently).
@@ -364,9 +372,13 @@ pub fn peer_closed(fd: RawFd) -> bool {
     unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & (ev | libc::POLLHUP | libc::POLLERR)) != 0 }
 }
 
-/// Nonblocking read into `dst`.
+/// Nonblocking read from a socket into `dst`: `recv` skips `read`'s file layer (365 fewer kernel instructions per call).
 #[inline]
 pub fn read_into(fd: RawFd, dst: &mut [u8]) -> ReadOutcome {
+    read_res(unsafe { libc::recv(fd, dst.as_mut_ptr() as *mut libc::c_void, dst.len(), 0) })
+}
+/// `read_into` for a pipe, where `recv` fails with `ENOTSOCK`.
+pub fn read_pipe(fd: RawFd, dst: &mut [u8]) -> ReadOutcome {
     read_res(unsafe { libc::read(fd, dst.as_mut_ptr() as *mut libc::c_void, dst.len()) })
 }
 
@@ -468,18 +480,19 @@ pub fn meminfo_recycle_ok_raw(info: &[u32; 6], dst_ip: Ipv4Addr) -> bool {
 pub fn tx_queue_empty(fd: RawFd) -> bool { so_meminfo(fd).is_some_and(|i| i[5] == 0) }
 
 /// Zero-copy kernel RX discard before `close(fd)` when unsent TX bytes remain, preventing Linux `tcp_close()` RST.
-pub fn drain_rx_trunc(fd: RawFd) {
+/// `false` = the peer's EOF or an error: nothing more will come.
+pub fn drain_rx_trunc(fd: RawFd) -> bool {
     #[cfg(target_os = "linux")]
-    for _ in 0..8 {
-        if unsafe { libc::recv(fd, std::ptr::null_mut(), 1 << 20, libc::MSG_TRUNC | libc::MSG_DONTWAIT) } <= 0 { break; }
-    }
+    let (buf, len, flags) = (std::ptr::null_mut(), 1 << 20, libc::MSG_TRUNC | libc::MSG_DONTWAIT);
     #[cfg(not(target_os = "linux"))]
-    {
-        let mut buf = [0u8; 4096];
-        for _ in 0..8 {
-            if unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::MSG_DONTWAIT) } <= 0 { break; }
-        }
+    let mut b = [0u8; 4096];
+    #[cfg(not(target_os = "linux"))]
+    let (buf, len, flags) = (b.as_mut_ptr() as *mut libc::c_void, b.len(), libc::MSG_DONTWAIT);
+    for _ in 0..8 {
+        let n = unsafe { libc::recv(fd, buf, len, flags) };
+        if n <= 0 { return n < 0 && would_block(last_errno()); }
     }
+    true
 }
 
 /// Reset a Linux IPv4 TCP socket in place via `connect(AF_UNSPEC)` (`tcp_disconnect()`).
@@ -1261,6 +1274,16 @@ pub fn fill_random(dst: &mut [u8]) -> io::Result<()> {
 #[inline] pub fn shutdown_write(fd: RawFd) { unsafe { libc::shutdown(fd, libc::SHUT_WR); } }
 #[inline] pub fn fd_readable_now(fd: RawFd) -> bool { poll_in(fd, 0) }
 
+/// `false` only when `lfd`'s accept queue is empty; a failed or odd `poll` says `true` and leaves the verdict to `accept4`.
+/// For listeners shared by several workers: an empty `accept4` is no cheap probe, because the kernel allocates an fd,
+/// inode and file and takes the listener's sleeping lock before it looks at the queue (measured on Linux 7.0: 1 us
+/// alone, 3 us with 4 and 18 us with 8 threads on one listener). `poll` reads the queue without that lock (0.13-0.4 us).
+#[inline]
+pub fn accept_pending(lfd: RawFd) -> bool {
+    let mut pfd = libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut pfd, 1, 0) != 0 }
+}
+
 pub const NOFILE_AUTO_MAX: u64 = 1_048_576;
 
 /// Result of inspecting / raising `RLIMIT_NOFILE` at startup.
@@ -1324,6 +1347,13 @@ pub fn raise_nofile_ex(raise: bool) -> NofileInfo {
     }
     let (asoft, ahard) = get_nofile().unwrap_or((bs, bh));
     NofileInfo { before_soft: bs, before_hard: bh, after_soft: asoft, after_hard: ahard, warn }
+}
+
+/// Size the process's fd table for `n` fds; call it before any thread starts. The kernel doubles the table as fds are
+/// opened, and once threads share it each doubling waits for an RCU grace period (4-6 ms) inside that `socket()`.
+pub fn presize_fd_table(n: u64) {
+    let fd = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, to_rlim(n) as libc::c_int - 1) };
+    if fd >= 0 { close_raw_fd(fd); }
 }
 
 /// Raise `RLIMIT_NOFILE` up to the hard limit (capped at 1,048,576) and return the active limit.
@@ -1559,6 +1589,11 @@ pub fn outq_bytes(fd: RawFd) -> Option<u32> {
     }
     #[cfg(not(target_os = "linux"))]
     { let _ = fd; None }
+}
+
+/// `tcp_wmem[2]`: the largest send buffer TCP autotuning gives a socket; 0 where unknown.
+pub fn sndbuf_autotune_max() -> u32 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem").ok().and_then(|s| s.split_whitespace().nth(2)?.parse().ok()).unwrap_or(0)
 }
 
 /// One-time startup check of `/proc/sys/net/ipv4/tcp_{available,allowed}_congestion_control` for `"bbr"`,

@@ -60,7 +60,7 @@ Every page starts with what it gets you and a block you can copy. The explanatio
 | [Memory](memory.md) | Automatic cgroup memory valve (`MEM_SOFT`/`MEM_HARD`), zero-heap-owner connection sizing, kernel TCP memory. |
 | [Troubleshooting](troubleshooting.md) | Problems by symptom, startup hints, known limits. |
 | [Configuration reference](configuration.md) | All options matching `finalwisp --help` and `finalwisp --help-all`, config file syntax, `--public`. |
-| [Benchmarks](benchmarks.md) | Verified v2.0.0 multi-box Tier 2 results, competitor comparisons, and methodology. |
+| [Benchmarks](benchmarks.md) | Verified v2.1.0 and v2.0.0 multi-box Tier 2 results, competitor comparisons, and methodology. |
 | [Benchmarking](benchmarking.md) | The `wbench` load generator and test tools. |
 | [Deployment guide](deployment.md) | Index pointing to the split deployment pages above. |
 

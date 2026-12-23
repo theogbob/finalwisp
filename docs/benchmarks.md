@@ -3,6 +3,22 @@
 How finalwisp compares with other Wisp servers on the same hardware under identical loads. The short summary is in the
 [README](../README.md#performance). To run the same tests yourself, see [benchmarking](benchmarking.md).
 
+## v2.1.0 Paired Results vs `v2.0.1` (Multi-Box Tier 2, `n=16` Balanced A/B)
+
+Measured across two 2-core AMD EPYC VPSes (VPS A: EPYC Milan CUBIC, Linux 6.8; VPS B: EPYC Rome BBR, Linux 6.8;
+3,088 paired samples, 0 errors, 0 OOMs) and a 4-vCPU Zen 5 Linux 7.0 VM (33 cells, 0 errors):
+
+| Workload | `v2.1.0` vs `v2.0.1` | Scope & Notes |
+|---|---|---|
+| Proxied browsing behind nginx 1.24.0 (`50M` / `100M`, `ws` & `wss`) | **`4.7x – 12.0x` faster p50** | `1,355 -> 122 ms` (`50M`), `916 -> 131 ms` (`100M`), total rate `0.965x–1.006x`; plain 300M CPU `0.98x–1.08x`; CUBIC stalls `2/120` vs `5/120` |
+| Interactive `wss://` `rr` beside bulk (`5,000 rps`) | **`4.3x – 5.1x` lower p99** | `39.5 -> 7.7 ms` (VPS B), `41.6 -> 9.7 ms` (VPS A); saturated-CPU bulk share `-8.5%` |
+| Mixed `wss://` `browse` beside bulk | **`2.16x – 2.34x` req/s** | Page p50 `20.8 -> 8.6 ms` / `24.0 -> 8.6 ms`, p99 `58 -> 24 ms` / `73 -> 34 ms` |
+| Multi-dest stream churn (`64` / `256` dests, `ws` & `wss`) | **`2.66x – 2.72x`** (Zen 5) / **`1.08x – 1.19x`** (VPS) | `-61%` cycles/op (Zen 5), `-16%` to `-27%` CPU/stream (VPS), `0` refusals at `nofile=1024`; cyclic `8192` dest `ws` `-3.7%` on VPS B (`0.999x` `wss`) |
+| 100 ms BBR WAN plain `1x1` download | **`+16.3%` (`ws`) / `+18.2%` (`wss`)** | VPS B real BBR link (`+26.7%` `ws` / `+12.3%` `wss 50x1` on Zen 5), `<= 0.1 MiB` extra RSS |
+| `wss://` connection churn (`2w` VPS) | **`+5.5% – +6.1%`** | Loopback core guards (`download 1x1`, `upload 10x10`, `echo 10x10`, `rr 10x10`, `ws connchurn`) tie or improve on both VPSes |
+
+---
+
 ## v2.0.0 Paired Results (Multi-Box Tier 2, `n=16` Balanced A/B)
 
 Measured on two 2-core AMD EPYC VPSes (VPS A: EPYC Milan with VAES, Linux 6.8; VPS B: EPYC Rome, Linux 6.8) inside

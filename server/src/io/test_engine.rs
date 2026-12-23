@@ -68,6 +68,14 @@ impl TestEngine {
         for &fd in &sv {
             super::sock::set_nonblocking(fd)?;
             super::sock::set_cloexec(fd)?;
+            // BSD and macOS default to about 8 KiB here; the tests write up to 64 KiB at once.
+            #[cfg(not(target_os = "linux"))]
+            for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                let n: libc::c_int = 256 * 1024;
+                if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&n as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
         }
         Ok((sv[0], sv[1]))
     }
@@ -113,6 +121,10 @@ impl Engine for TestEngine {
 
     fn target_release(&mut self, t: Target, how: Release) -> Released {
         self.inner.target_release(t, how)
+    }
+
+    fn set_pool_cap(&mut self, cap: usize) {
+        self.inner.set_pool_cap(cap);
     }
 
     fn pool_len(&self) -> usize {

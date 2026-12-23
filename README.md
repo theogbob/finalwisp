@@ -18,13 +18,13 @@ finalwisp is that server.
 finalwisp is one static binary for Linux on x86_64. It needs nothing else on the machine.
 
 ```sh
-V=v2.0.0
+V=v2.1.0
 curl -LO https://github.com/theogbob/finalwisp/releases/download/$V/finalwisp-$V-x86_64-linux.tar.gz
 curl -LO https://github.com/theogbob/finalwisp/releases/download/$V/SHA256SUMS
 tar -xzf finalwisp-$V-x86_64-linux.tar.gz
 sha256sum -c SHA256SUMS      # must print OK twice: the download, and the binary inside it
 sudo install -m 0755 finalwisp-$V-x86_64-linux/finalwisp /usr/local/bin/finalwisp
-finalwisp --version          # finalwisp 2.0.0
+finalwisp --version          # finalwisp 2.1.0
 ```
 
 All versions are on the [Releases](https://github.com/theogbob/finalwisp/releases) page. To build it yourself (Linux,
@@ -44,7 +44,7 @@ To check that it runs, in a second terminal:
 
 ```sh
 curl http://127.0.0.1:6001/
-# finalwisp/2.0.0: this is a Wisp server
+# finalwisp/2.1.0: this is a Wisp server
 ```
 
 ### 2. Direct `wss://` (recommended for public servers)
@@ -125,8 +125,21 @@ The image starts with `--preset public`. [Docker](docs/service.md#docker) covers
 
 ## Performance
 
-finalwisp 2.0.0 is a ground-up rewrite with zero heap allocations on idle or keeping-up connections (`128 B` stream,
-`256 B` connection) and a pure-userspace hybrid TLS data plane.
+finalwisp 2.1 builds on the zero-allocation v2 core (`128 B` stream, `256 B` connection, pure-userspace hybrid TLS)
+with major real-world gains on proxied browsing, interactive responsiveness under load, multi-destination churn, and
+WAN downloads:
+
+### Paired `v2.1.0` vs `v2.0.1` (Multi-Box Tier 2: two 2-core EPYC VPSes + Zen 5 Linux 7.0)
+
+- **Browsing behind nginx (`50-100 Mbit`, real nginx 1.24.0):** **`4.7x-12.0x` faster** median page loads alongside
+  active downloads (`~1.3-1.45 s -> 120-137 ms`), with `0.98x-1.08x` CPU/MiB on plain 300 Mbit downloads and no CUBIC
+  stall regression.
+- **Interactive latency beside bulk `wss://`:** **`4.3x-5.1x` lower** `rr` p99 (`39.5 -> 7.7 ms`, `41.6 -> 9.7 ms`) and
+  **`2.16x-2.34x`** higher mixed `wss://` browse requests/s (trading ~8.5% bulk share only when CPU is 100% saturated).
+- **Multi-destination stream churn (64-256 destinations):** **`2.66x-2.72x` faster** (`-61%` cycles/op) on Zen 5 and
+  **`1.08x-1.19x` faster** (`-16%` to `-27%` CPU/stream) on 2-core EPYC VPSes, with zero refusals at `nofile=1024`.
+- **100 ms BBR WAN downloads & `wss://` connchurn:** **`+16%-18%`** on real VPS BBR links (`+27%` emulated `ws://`)
+  with `<= 0.1 MiB` extra RSS, plus **`+5.5%-6.1%`** `wss://` connection churn on 2-core VPSes (`+9.3%` on laptop).
 
 ### Paired `v2.0.0` vs `v1.6.0` and Rust competitors (2-core VPS, loopback, `n=16` paired)
 

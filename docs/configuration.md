@@ -1,6 +1,6 @@
 # Configuration reference
 
-Every option `finalwisp 2.0.0` accepts, grouped to match `finalwisp --help-all`. The binary itself is the source of
+Every option `finalwisp 2.1.0` accepts, grouped to match `finalwisp --help-all`. The binary itself is the source of
 truth: `finalwisp --help` prints the 18 everyday options and quickstart; `finalwisp --help-all` prints every option
 and tuning override.
 
@@ -78,7 +78,7 @@ mem-budget 1G
 | `--show-config` | | | | Validate config, print effective settings, and exit `0` |
 | `--help` | `-h` | | | Print the 18 everyday options and quickstart |
 | `--help-all` | | | | Print all grouped options and tuning overrides |
-| `--version` | `-V` | | | Print version (`finalwisp 2.0.0`) and exit |
+| `--version` | `-V` | | | Print version (`finalwisp 2.1.0`) and exit |
 
 ## TLS & Fronting
 

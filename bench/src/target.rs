@@ -431,6 +431,11 @@ async fn handle(mut sock: TcpStream, ctx: &RunCtx, conn_id: u64) -> io::Result<(
                             sock.write_all(&zeros[..w]).await?;
                             tc.add_out(w as u64);
                             left -= w;
+                            // Without this, each bulk body holds the thread for tokio's 128-write budget and small
+                            // replies wait about 5 ms in the target: browse + --bulk then measures the target.
+                            if left > 0 {
+                                tokio::task::yield_now().await;
+                            }
                         }
                     }
                 }

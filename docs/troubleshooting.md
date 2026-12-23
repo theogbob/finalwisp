@@ -7,9 +7,9 @@ First verify the server answers (use `https://` for built-in TLS):
 ```sh
 curl -i http://HOST:PORT/
 # HTTP/1.1 200 OK
-# Server: finalwisp/2.0.0
+# Server: finalwisp/2.1.0
 # ...
-# finalwisp/2.0.0: this is a Wisp server
+# finalwisp/2.1.0: this is a Wisp server
 ```
 
 Then inspect effective settings without starting the server:

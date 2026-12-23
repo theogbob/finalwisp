@@ -4,7 +4,7 @@
 //! cancelled timers never accumulate as zombies (used by M3 DNS flights).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TimerKind { DnsFlight, DownPace }
+pub enum TimerKind { DnsFlight, SndRetry }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimerEntry { pub kind: TimerKind, pub idx: u32, pub gen: u32 }

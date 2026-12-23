@@ -61,6 +61,11 @@ pub mod sflags {
     pub const PEND_HELD: u32 = 1 << 18;
     /// Target socket has a locked `SO_RCVBUF` cap (slow-reader or local multiplexed TLS bulk) and must not be recycled.
     pub const LOCAL_RX_CAP: u32 = 1 << 19;
+    /// Client sent Wisp CLOSE while `pend` still holds upload bytes; drain `pend` then close silently.
+    pub const CLIENT_CLOSED: u32 = 1 << 20;
+    /// Bits 29..=31 count the full reads a young response has sent from the small lane (saturates at 7).
+    pub const YOUNG_ONE: u32 = 1 << 29;
+    pub const YOUNG_MAX: u32 = 7 << 29;
 }
 
 pub const NO_BUCKET: u8 = u8::MAX;

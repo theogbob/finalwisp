@@ -16,13 +16,13 @@ finalwisp          # after the install below: serves ws://127.0.0.1:6001/
 ## Install
 
 ```sh
-V=v2.0.0
+V=v2.1.0
 curl -LO https://github.com/theogbob/finalwisp/releases/download/$V/finalwisp-$V-x86_64-linux.tar.gz
 curl -LO https://github.com/theogbob/finalwisp/releases/download/$V/SHA256SUMS
 tar -xzf finalwisp-$V-x86_64-linux.tar.gz
 sha256sum -c SHA256SUMS      # must print OK twice: the download, and the binary inside it
 sudo install -m 0755 finalwisp-$V-x86_64-linux/finalwisp /usr/local/bin/finalwisp
-finalwisp --version          # finalwisp 2.0.0
+finalwisp --version          # finalwisp 2.1.0
 ```
 
 finalwisp is one static binary for Linux on x86_64. It has no runtime dependencies and no minimum glibc version.
@@ -71,12 +71,12 @@ To check it from the same machine, in a second terminal:
 ```sh
 curl -i http://127.0.0.1:6001/
 # HTTP/1.1 200 OK
-# Server: finalwisp/2.0.0
+# Server: finalwisp/2.1.0
 # Content-Type: text/plain
 # Connection: close
 # Content-Length: 40
 #
-# finalwisp/2.0.0: this is a Wisp server
+# finalwisp/2.1.0: this is a Wisp server
 ```
 
 Stop it with Ctrl-C. Open connections get up to 30 seconds to finish (`--drain-secs`); a second Ctrl-C exits at once

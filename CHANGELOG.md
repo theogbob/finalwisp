@@ -1,5 +1,53 @@
 # Changelog
 
+## v2.1.0
+
+Performance, responsiveness, and reliability release cutting proxied browsing latency behind nginx by 5x to 12x,
+improving interactive latency alongside bulk transfers by 4x to 5x, boosting multi-destination stream churn up to
+2.7x, and fixing three edge-case upload/TLS/SNI bugs while staying smaller than v2.0.1 (`16,313` production lines).
+
+### Highlights
+
+- **Reply-gated paced PONG download window & young-response priority:** Replaces the slow-link TLS pacer with a
+  keyed-marker WebSocket PING/PONG download window that activates only when small replies share a WAN or reverse-proxied
+  connection with bulk downloads (staying warm for 30 s, pacing releases to one window per RTT via `SO_MAX_PACING_RATE`,
+  and leaving plain downloads on the unthrottled fast path). Cuts median page load time behind nginx by **4.7x to 12x**
+  (`~1.3-1.45 s -> 120-137 ms`) and on direct WAN links by **1.3x to 2.5x**, with parity CPU/MiB on plain 300 Mbit
+  nginx downloads (`0.98x-1.08x`) and no stall regression on CUBIC links.
+- **Small-frames-first & resumable 100 us bulk slices:** Serves small interactive frames and UDP before bulk data,
+  slicing bulk loops into resumable turns so interactive traffic never waits behind millisecond-scale bulk turns. Cuts
+  `wss://` request/response p99 beside 5,000 rps bulk by **4.3x to 5.1x** (`39.5 -> 7.7 ms`, `41.6 -> 9.7 ms`), doubles
+  mixed `wss://` browse throughput (**2.16x to 2.34x** requests/s), and uses `recv(2)` on sockets (`-365` instructions
+  per call). *Trade-off:* when CPU is 100% saturated by simultaneous 5,000 rps interactive traffic and bulk `wss://`
+  downloads, bulk share drops ~8.5% in exchange for 4x-5x lower interactive p99 (total rate holds at `0.97x-1.01x` on
+  50-100 Mbit WAN links).
+- **Budgeted 512-socket per-destination pool with warm-reuse gating:** Replaces the 32-destination fixed pool with a
+  per-destination pool capped by process FD and memory budgets (up to 512/worker) that requires warm reuse to hold a
+  slot and evicts idle sockets under `FD_PRESSURE` / `MEM_SOFT`. Lifts 64-256 destination stream churn by **2.66x to
+  2.72x** on Zen 5 (`-61%` cycles/op) and **1.08x to 1.19x** (`-16%` to `-27%` CPU/stream) on 2-core EPYC VPSes, with
+  `0` stream refusals even under tight `nofile=1024`. *Note:* cyclic 8,192-destination plain `ws://` churn measured
+  `-3.7%` on one older non-VAES EPYC host (`0.999x` on `wss://`, `0.990x` on Milan, `1.011x` on Zen 5).
+- **Safe 10 ms WAN send-buffer write retry:** Retries blocked client writes every 10 ms on long-fat WAN links without
+  raising `SO_SNDBUF` limits (zero memory bloat), lifting 100 ms BBR WAN downloads by **+16% to +18%** on real VPS
+  links and **+27%** on emulated links.
+- **Close/ticket segment coalescing (`MSG_MORE`) & 4+ worker accept pre-check:** Packs final close frames / TLS 1.3
+  tickets with following segments (`+5.5%` to `+6.1%` 2-worker `wss://` connchurn on 2-core VPSes, `+9.3%` on laptop)
+  and avoids redundant `accept4` contention on listeners shared by 4 or more workers.
+
+### Fixes
+
+- **Upload tail preservation on immediate Wisp `CLOSE`:** Streams with queued outbound upload data (`pend`) now unlink
+  their stream ID for immediate reuse and drain remaining bytes cleanly to target EOF (bounded by the 5 s stall timeout
+  and cancelled immediately on WebSocket `OP_CLOSE` or disconnect) instead of truncating the tail.
+- **Zero-`pend` burst clamp under worker backpressure:** Clamps reads on zero-`pend` connections to `64 KiB` when worker
+  pending bytes exceed cap or `MEM_HARD` is active, preventing spurious `0x49` stream closes on bursty uploads.
+- **Terminal TLS TX ordering:** Sealing `close_notify` (or `SHUT_WR`) is now strictly terminal for TX, preventing
+  subsequent `KeyUpdate` responses or fatal alerts from being sealed after `close_notify`.
+- **SNI passthrough backend reset delivery:** Delivers buffered backend replies even when the passthrough backend resets
+  the TCP connection immediately after writing.
+- **Benchmark harness (`wbench`):** Fixed `browse --bulk` reply target interleaving so small responses are not delayed
+  behind bulk body loops.
+
 ## v2.0.1
 
 Focused post-v2.0.0 release fixing verified edge-case reliability bugs, cutting light-load memory usage on high-core

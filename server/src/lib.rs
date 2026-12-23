@@ -1071,7 +1071,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bt_epoll_32_bucket_lru_and_fd_exactness() {
+    fn bt_epoll_first_touch_probation_and_fd_exactness() {
         use std::net::TcpListener;
 
         let mut listeners = Vec::new();
@@ -1109,7 +1109,7 @@ mod tests {
         }
         eng.poll(Some(Duration::from_millis(1)), &mut out).unwrap();
         assert_eq!(eng.pool_len() as isize, live_fds, "pool_len must match tracked live_fds");
-        assert!(eng.pool_len() >= 32, "32 hot endpoints should remain pooled (got {})", eng.pool_len());
+        assert_eq!(eng.pool_len(), 36, "every destination released twice stays pooled");
 
         // Evict everything and verify exact 0 live_fds.
         let evicted = eng.pool_evict(usize::MAX, u64::MAX);
@@ -1119,10 +1119,144 @@ mod tests {
         drop(listeners);
     }
 
+    /// More destinations than the pool may hold: it never exceeds its cap, a socket only ever comes back for its own
+    /// destination, the longest-idle ones make room, and every fd is accounted for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_many_destinations_reuse_own_key_only_and_evict_longest_idle() {
+        use crate::io::epoll::EpollEngine;
+        use std::os::fd::FromRawFd;
+        sock::raise_nofile();
+        const CAP: usize = 64;
+        let (n, mut swap_tries) = (CAP + 100, 0);
+        let ls: Vec<_> = (0..n + 2).map(|_| sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024).unwrap()).collect();
+        let key = |i: usize| (Ipv4Addr::LOCALHOST, ls[i].1.port());
+        let mut eng = EpollEngine::new(PipeBudget::with_max(2)).unwrap();
+        eng.set_pool_cap(CAP);
+        let (mut out, mut live) = (Vec::new(), 0isize);
+        let mut cycle = |eng: &mut EpollEngine, i: usize, live: &mut isize| {
+            let t = eng.target_open(Family::V4, Some(key(i))).unwrap();
+            assert_eq!(t.dst(), Some(key(i)));
+            let recycled = t.recycled();
+            if !recycled { *live += 1; }
+            let _ = sock::connect_nonblocking(t.fd(), SocketAddr::from(key(i)));
+            // SAFETY: borrowed fd, never dropped by the wrapper.
+            let peer = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(t.fd()) }).peer_addr().unwrap();
+            assert_eq!(peer, SocketAddr::from(key(i)), "socket must reach the destination it was opened for");
+            let r = eng.target_release(t, Release::Recycle);
+            if r != Released::Pooled { *live -= 1; }
+            assert!(eng.pool_len() <= CAP);
+            if i.is_multiple_of(8) { std::thread::sleep(Duration::from_millis(1)); } // spread `idle_since_ms`
+            eng.poll(Some(Duration::ZERO), &mut out).unwrap();
+            (recycled, r)
+        };
+        for i in 0..n {
+            assert_eq!(cycle(&mut eng, i, &mut live), (false, Released::Aborted), "first release is only remembered");
+            if i < CAP {
+                assert_eq!(cycle(&mut eng, i, &mut live), (false, Released::Pooled));
+                continue;
+            }
+            // Full: most new sockets are closed, one in eight or so replaces the longest-idle one.
+            let mut tries = 1;
+            loop {
+                match cycle(&mut eng, i, &mut live) {
+                    (false, Released::Aborted) if tries < 200 => tries += 1,
+                    r => { assert_eq!(r, (false, Released::PooledSwapped)); break; }
+                }
+            }
+            swap_tries += tries;
+        }
+        assert!((3 * 100..16 * 100).contains(&swap_tries), "{swap_tries} tries for 100 swaps");
+        assert_eq!((eng.pool_len(), live), (CAP, CAP as isize));
+        assert!((n - 12..n).all(|i| cycle(&mut eng, i, &mut live).0), "the most recent destinations are all still pooled");
+        assert!(eng.target_open_pooled(key(n + 1)).is_none(), "unknown destination never gets a pooled socket");
+        live -= eng.pool_evict(usize::MAX, u64::MAX) as isize;
+        assert_eq!((eng.pool_len(), live), (0, 0));
+        for (l, _) in ls { sock::close_raw_fd(l); }
+    }
+
+    /// Sockets nobody reuses hardly enter the pool (they would only cost memory and cache), whether it is full or not;
+    /// once sockets are reused, new destinations get in at the normal rate. One that has gone cold is closed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_takes_sockets_in_only_while_they_are_reused() {
+        use crate::io::epoll::{EpollEngine, POOL_MAX};
+        sock::raise_nofile();
+        let ls: Vec<_> = (0..3).map(|_| sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024).unwrap()).collect();
+        let mut eng = EpollEngine::new(PipeBudget::with_max(2)).unwrap();
+        let mut out = Vec::new();
+        // `n` sockets of one destination open at once, so none of them can reuse another; returns how many the pool took.
+        let mut wave = |eng: &mut EpollEngine, dest: usize, n: usize| {
+            let key = (Ipv4Addr::LOCALHOST, ls[dest].1.port());
+            let ts: Vec<_> = (0..n).map(|_| eng.target_open(Family::V4, Some(key)).unwrap()).collect();
+            for t in &ts { let _ = sock::connect_nonblocking(t.fd(), SocketAddr::from(key)); }
+            eng.poll(Some(Duration::ZERO), &mut out).unwrap();
+            let kept = ts.into_iter().map(|t| eng.target_release(t, Release::Recycle)).filter(|r| matches!(r, Released::Pooled | Released::PooledSwapped)).count();
+            eng.poll(Some(Duration::ZERO), &mut out).unwrap();
+            assert!(eng.pool_len() <= POOL_MAX);
+            kept
+        };
+        for dest in 0..3 { assert_eq!(wave(&mut eng, dest, 1), 0, "a first release is only remembered"); }
+        assert_eq!(wave(&mut eng, 0, POOL_MAX), POOL_MAX, "the first fill is free");
+        let unpaid = wave(&mut eng, 1, 400);
+        assert!((1..=16).contains(&unpaid), "{unpaid} of 400 swapped in without any reuse");
+        for _ in 0..160 { assert_eq!(wave(&mut eng, 0, 1), 1); }
+        let paid = wave(&mut eng, 2, 160);
+        assert!((10..=32).contains(&paid), "{paid} of 160 swapped in after 160 reuses");
+        eng.pool_evict(usize::MAX, u64::MAX);
+        let kept = wave(&mut eng, 1, 400);
+        assert!((160 - paid..200).contains(&kept), "{kept} of 400 taken into the empty pool");
+
+        eng.pool_evict(usize::MAX, u64::MAX);
+        eng.set_pool_cap(8);
+        std::thread::sleep(Duration::from_millis(2));
+        while eng.pool_len() == 0 { wave(&mut eng, 0, 1); }
+        for _ in 0..3 * 8 {
+            assert_eq!(eng.pool_evict(32, 0), 0, "still worth keeping");
+            let t = eng.target_open(Family::V4, None).unwrap();
+            assert_ne!(eng.target_release(t, Release::LingerAbort), Released::Pooled);
+        }
+        let t = eng.target_open(Family::V4, None).unwrap();
+        eng.target_release(t, Release::LingerAbort);
+        assert_eq!((eng.pool_evict(32, 0), eng.pool_len()), (1, 0), "three pools' worth of streams later it is cold");
+        for (l, _) in ls { sock::close_raw_fd(l); }
+    }
+
+    /// Destinations that come back while their socket is warm keep the pool full; when they all take too long, it
+    /// empties itself and stays that way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_empties_itself_when_every_socket_goes_cold() {
+        use crate::io::epoll::EpollEngine;
+        const CAP: usize = 4; // cold after 12 streams
+        let ls: Vec<_> = (0..64).map(|_| sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024).unwrap()).collect();
+        for (dests, want) in [(8, 3.0..=4.0), (64, 0.0..=1.0)] {
+            let mut eng = EpollEngine::new(PipeBudget::with_max(2)).unwrap();
+            eng.set_pool_cap(CAP);
+            std::thread::sleep(Duration::from_millis(2));
+            let (mut out, mut idle) = (Vec::new(), 0);
+            for i in 0..6000 {
+                let key = (Ipv4Addr::LOCALHOST, ls[i % dests].1.port());
+                let t = eng.target_open(Family::V4, Some(key)).unwrap();
+                let _ = sock::connect_nonblocking(t.fd(), SocketAddr::from(key));
+                eng.target_release(t, Release::Recycle);
+                eng.poll(Some(Duration::ZERO), &mut out).unwrap();
+                if i % 4 == 0 { eng.pool_evict(32, 0); }
+                if i >= 5000 { idle += eng.pool_len(); }
+            }
+            let mean = idle as f64 / 1000.0;
+            assert!(want.contains(&mean), "{dests} destinations: {mean} idle sockets on average, want {want:?}");
+            eng.pool_evict(usize::MAX, u64::MAX);
+        }
+        for (l, _) in ls { sock::close_raw_fd(l); }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn t3_epoll_single_ep_scales_past_32_and_yields_fairly_under_contention() {
-        let (l_hot, a_hot) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 256).unwrap();
+        use crate::io::epoll::POOL_MAX;
+        sock::raise_nofile();
+        let (l_hot, a_hot) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024).unwrap();
         let k_hot = (Ipv4Addr::LOCALHOST, a_hot.port());
         let (l_sib, a_sib) = sock::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 64).unwrap();
         let k_sib = (Ipv4Addr::LOCALHOST, a_sib.port());
@@ -1146,10 +1280,10 @@ mod tests {
             live_fds -= 1;
         }
 
-        // Open 129 concurrent sockets to k_hot: recycle 128 in one wave (must scale past old
-        // MAX_POOLED_PER_EP=32 and HIT_MISS_THROTTLE=8 to fill MAX_POOLED_TOTAL=128), keep #129 held.
-        let mut batch = Vec::with_capacity(129);
-        for _ in 0..129 {
+        // Open POOL_MAX + 1 concurrent sockets to k_hot: recycle POOL_MAX in one wave (one destination may fill the
+        // whole pool), keep the last one held.
+        let mut batch = Vec::with_capacity(POOL_MAX + 1);
+        for _ in 0..=POOL_MAX {
             batch.push(open_and_connect(&mut eng, k_hot, &mut live_fds));
         }
         eng.poll(Some(Duration::from_millis(5)), &mut out).unwrap();
@@ -1158,31 +1292,40 @@ mod tests {
             assert_eq!(eng.target_release(t, Release::Recycle), Released::Pooled);
         }
         eng.poll(Some(Duration::from_millis(1)), &mut out).unwrap();
-        assert_eq!(eng.pool_len(), 128);
-        assert_eq!(live_fds, 129);
+        assert_eq!(eng.pool_len(), POOL_MAX);
+        assert_eq!(live_fds, POOL_MAX as isize + 1);
 
-        // Now sibling k_sib opens & recycles 4 sockets at MAX_POOLED_TOTAL=128:
-        // must succeed via 1-for-1 swap (`PooledSwapped`) trimming k_hot down to 124, keeping pool_len == 128.
-        let mut sib_batch = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..60 { // reuses pay for the swaps
+            let t = open_and_connect(&mut eng, k_hot, &mut live_fds);
+            assert_eq!((t.recycled(), eng.target_release(t, Release::Recycle)), (true, Released::Pooled));
+            eng.poll(Some(Duration::ZERO), &mut out).unwrap();
+        }
+        // Now sibling k_sib recycles 60 sockets at POOL_MAX: about one in eight takes the place of a k_hot socket
+        // (`PooledSwapped`), keeping pool_len == POOL_MAX; the others close.
+        let (mut sib_batch, mut swapped) = (Vec::new(), 0);
+        for _ in 0..60 {
             sib_batch.push(open_and_connect(&mut eng, k_sib, &mut live_fds));
         }
         eng.poll(Some(Duration::from_millis(2)), &mut out).unwrap();
         for t in sib_batch {
-            assert_eq!(eng.target_release(t, Release::Recycle), Released::PooledSwapped);
-            live_fds -= 1; // 1-for-1 swap closed 1 pooled socket
+            match eng.target_release(t, Release::Recycle) {
+                Released::PooledSwapped => swapped += 1,
+                r => assert_eq!(r, Released::Aborted),
+            }
+            live_fds -= 1; // closed itself, or the socket it replaced
         }
+        assert!((2..=20).contains(&swapped), "{swapped} of 60 swapped in");
         eng.poll(Some(Duration::from_millis(1)), &mut out).unwrap();
-        assert_eq!(eng.pool_len(), 128);
-        assert_eq!(live_fds, 129);
+        assert_eq!(eng.pool_len(), POOL_MAX);
+        assert_eq!(live_fds, POOL_MAX as isize + 1);
 
-        // Over-quota k_hot (124 >= 32) at MAX_POOLED_TOTAL=128 must NOT steal back from smaller k_sib!
+        // Over-quota k_hot (>= POOL_SET_SHARE) at POOL_MAX must NOT steal back from smaller k_sib!
         assert_eq!(eng.target_release(extra_hot, Release::Recycle), Released::Aborted);
         live_fds -= 1;
-        assert_eq!(eng.pool_len(), 128);
-        assert_eq!(live_fds, 128);
-        // Confirm all 4 k_sib sockets are still intact in pool!
-        for _ in 0..4 {
+        assert_eq!(eng.pool_len(), POOL_MAX);
+        assert_eq!(live_fds, POOL_MAX as isize);
+        // Confirm all k_sib sockets are still intact in pool!
+        for _ in 0..swapped {
             let p = eng.target_open_pooled(k_sib).expect("k_sib pooled socket must not be starved");
             assert_eq!(eng.target_release(p, Release::LingerAbort), Released::Aborted);
             live_fds -= 1;

@@ -48,7 +48,7 @@ finalwisp in its own systemd unit also gives it a dedicated cgroup for accurate 
 
 ## Docker
 
-The image is `ghcr.io/theogbob/finalwisp`. Each release has a tag (`v2.0.0`), and `latest` is the newest release.
+The image is `ghcr.io/theogbob/finalwisp`. Each release has a tag (`v2.1.0`), and `latest` is the newest release.
 
 ```sh
 docker run -d --name finalwisp -p 6001:6001 --stop-timeout 35 --memory 1g ghcr.io/theogbob/finalwisp:latest

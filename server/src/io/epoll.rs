@@ -10,12 +10,24 @@ use std::time::{Duration, Instant};
 use super::sock::{self, PipeBudget};
 use super::{Dir, Engine, EngineWake, Ev, Family, Kind, Pipe, Ready, Release, Released, Slot, SlotKind};
 
-const MAX_HOT_ENDPOINTS: usize = 32;
-const MAX_POOLED_PER_EP: usize = 32;
-const MAX_POOLED_TOTAL: usize = 128;
-const EP_INDEX_CAP: usize = 64;
-const NO_BUCKET: u8 = u8::MAX;
-const KEY_NONE: u64 = u64::MAX;
+/// Recycled sockets one worker may hold at most, idle or carrying a stream again (`lent`). `Limits::pool_cap` lowers it
+/// where fds or memory are short: an idle one costs 3.9 KiB of kernel memory (measured) and is charged to `FdGate`.
+pub(crate) const POOL_MAX: usize = 512;
+/// At the cap one in this many new sockets replaces the longest-idle one. Each swap costs a disconnect and a close;
+/// admitting every new socket would only make rare destinations push each other out.
+const POOL_SWAP_ONE_IN: u32 = 8;
+/// Every socket taken in must be paid for by the reuse of a warm one (the first `POOL_MAX` are free). Unpaid, one in this
+/// many gets in: enough to notice destinations that do come back, next to nothing when they do not.
+const POOL_UNPAID_ONE_IN: u32 = 64;
+/// A socket still idle after this many pools' worth of streams is cold and gets closed: its kernel memory has left the
+/// caches, so reusing it costs about what a new socket does, and more on CPUs with a small cache.
+const POOL_COLD_FACTOR: u32 = 3;
+/// At the cap, a set already holding this many sockets stops displacing sockets of other destinations.
+const POOL_SET_SHARE: usize = 32;
+const POOL_SETS: usize = 256;
+const GHOST_KEYS: usize = 4096;
+/// Non-empty sets sampled per eviction; the one with the longest-idle socket loses it.
+const EVICT_SAMPLES: usize = 8;
 
 #[derive(Clone)]
 pub struct EpollWaker {
@@ -37,38 +49,20 @@ fn pack_dst(dst: (Ipv4Addr, u16)) -> u64 {
     ((u32::from(dst.0) as u64) << 16) | (dst.1 as u64)
 }
 
+/// Top `log2(slots)` bits of a multiplicative hash (`slots` = a power of two).
 #[inline(always)]
-fn hash_dst(key: u64) -> usize {
-    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+fn hash_dst(key: u64, slots: usize) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - slots.trailing_zeros())) as usize
 }
 
+/// A disconnected socket. It may only ever reconnect to `key`: `tcp_disconnect` keeps `write_seq`, so
+/// the next ISN is predictable to the previous peer.
 struct PooledSock {
+    key: u64,
     fd: RawFd,
     slot: Slot,
     idle_since_ms: u64,
-}
-
-struct EpBucket {
-    key: u64,
-    last_use: u64,
-    ready: Vec<PooledSock>,
-    pending: Vec<PooledSock>,
-}
-
-impl EpBucket {
-    fn empty() -> Self {
-        Self {
-            key: KEY_NONE,
-            last_use: 0,
-            ready: Vec::new(),
-            pending: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn total(&self) -> usize {
-        self.ready.len() + self.pending.len()
-    }
+    opens: u32, // `EpollEngine::opens` when it was released
 }
 
 pub struct EpollEngine {
@@ -82,18 +76,19 @@ pub struct EpollEngine {
     slot_pooled: Vec<bool>,           // O(1) lookup by Target slot.idx()
     slot_fd: Vec<RawFd>,              // O(1) fd lookup by Target slot.idx() for sticky-lazy EPOLLOUT
     slot_out_armed: Vec<bool>,        // true once EPOLLOUT has been permanently added to Target slot
-    ep_index: [u8; EP_INDEX_CAP],     // O(1) open-addressed index: key -> bucket idx
-    buckets: Vec<EpBucket>,           // fixed MAX_HOT_ENDPOINTS direct-indexed LIFO buckets
-    orphan_idle: Vec<PooledSock>,     // sockets from LRU-evicted buckets awaiting swap or sweep
-    cold_ring: [u64; 16],             // key-only admission probation when all 32 buckets hold sockets
-    cold_ring_pos: usize,
-    touch_seq: u64,
+    pool: Vec<Vec<PooledSock>>,       // `POOL_SETS` sets by key hash, each ordered oldest to newest
+    pool_pending: Vec<PooledSock>,    // released during the current event batch; reusable after the next `poll()`
+    pool_hand: usize,                 // set where the next eviction starts sampling
+    ghosts: Vec<u64>,                 // last key released per hash slot: a first release is remembered, not pooled
     total_pooled: usize,
-    has_pending: bool,
+    lent: usize,                      // recycled sockets carrying a stream; `total_pooled + lent <= pool_cap`
+    pool_cap: usize,
+    swap_dice: u32,
+    reuses: usize,                    // of warm sockets, not yet spent on taking sockets in; at most one full turnover
+    opens: u32,                       // streams opened so far (wraps)
     pipe_budget: Arc<PipeBudget>,
     pipe_cache: Vec<(Pipe, u64)>,
     pipe_retry_at: Option<Instant>,
-    evict_hook_closed: usize,
 }
 
 /// After the kernel refuses a pipe (per-user pipe quota shared with other processes, fd limit), this worker
@@ -134,81 +129,20 @@ impl EpollEngine {
             slot_pooled: vec![false; 64],
             slot_fd: vec![-1; 64],
             slot_out_armed: vec![false; 64],
-            ep_index: [NO_BUCKET; EP_INDEX_CAP],
-            buckets: (0..MAX_HOT_ENDPOINTS).map(|_| EpBucket::empty()).collect(),
-            orphan_idle: Vec::new(),
-            cold_ring: [KEY_NONE; 16],
-            cold_ring_pos: 0,
-            touch_seq: 0,
+            pool: (0..POOL_SETS).map(|_| Vec::new()).collect(),
+            pool_pending: Vec::new(),
+            pool_hand: 0,
+            ghosts: vec![0; GHOST_KEYS],
             total_pooled: 0,
-            has_pending: false,
+            lent: 0,
+            pool_cap: POOL_MAX,
+            swap_dice: 0,
+            reuses: POOL_MAX,
+            opens: 0,
             pipe_cache: Vec::with_capacity(pipe_budget.cache_cap().min(32)),
             pipe_budget,
             pipe_retry_at: None,
-            evict_hook_closed: 0,
         })
-    }
-
-    #[inline]
-    fn find_bucket(&self, key: u64) -> Option<usize> {
-        let mut h = hash_dst(key);
-        loop {
-            let bi = self.ep_index[h];
-            if bi == NO_BUCKET {
-                return None;
-            }
-            if self.buckets[bi as usize].key == key {
-                return Some(bi as usize);
-            }
-            h = (h + 1) & (EP_INDEX_CAP - 1);
-        }
-    }
-
-    #[inline]
-    fn insert_ep_index(&mut self, key: u64, bi: u8) {
-        let mut h = hash_dst(key);
-        while self.ep_index[h] != NO_BUCKET {
-            h = (h + 1) & (EP_INDEX_CAP - 1);
-        }
-        self.ep_index[h] = bi;
-    }
-
-    #[inline]
-    fn remove_ep_index(&mut self, old_key: u64) {
-        const MASK: usize = EP_INDEX_CAP - 1;
-        let mut hole = hash_dst(old_key);
-        loop {
-            let bi = self.ep_index[hole];
-            if bi == NO_BUCKET {
-                return;
-            }
-            if self.buckets[bi as usize].key == old_key {
-                break;
-            }
-            hole = (hole + 1) & MASK;
-        }
-        let mut cur = (hole + 1) & MASK;
-        loop {
-            let bi = self.ep_index[cur];
-            if bi == NO_BUCKET {
-                self.ep_index[hole] = NO_BUCKET;
-                return;
-            }
-            let ideal = hash_dst(self.buckets[bi as usize].key);
-            if (hole.wrapping_sub(ideal) & MASK) < (cur.wrapping_sub(ideal) & MASK) {
-                self.ep_index[hole] = bi;
-                hole = cur;
-            }
-            cur = (cur + 1) & MASK;
-        }
-    }
-
-    #[inline]
-    fn init_bucket(&mut self, bi: usize, key: u64, seq: u64) {
-        let b = &mut self.buckets[bi];
-        b.key = key;
-        b.last_use = seq;
-        self.insert_ep_index(key, bi as u8);
     }
 
     #[inline]
@@ -228,67 +162,34 @@ impl EpollEngine {
         }
     }
 
-    /// Admit a newly seen cold key into a free/empty bucket, or track it in `cold_ring` if all 32
-    /// buckets currently hold live sockets. Returns `Some(bi)` only if the key was already hot in
-    /// `cold_ring` and promoted into an evicted LRU bucket.
-    fn admit_cold_key(&mut self, key: u64) -> Option<usize> {
-        self.touch_seq += 1;
-        let seq = self.touch_seq;
-
-        let mut empty_victim: Option<(usize, u64)> = None;
-        for (bi, b) in self.buckets.iter().enumerate() {
-            if b.key == KEY_NONE {
-                self.init_bucket(bi, key, seq);
-                return None;
-            }
-            if b.total() == 0 && empty_victim.is_none_or(|(_, lu)| b.last_use < lu) {
-                empty_victim = Some((bi, b.last_use));
-            }
-        }
-        if let Some((bi, _)) = empty_victim {
-            let old_key = self.buckets[bi].key;
-            self.remove_ep_index(old_key);
-            self.init_bucket(bi, key, seq);
-            return None;
-        }
-        if let Some(pos) = self.cold_ring.iter().position(|&k| k == key) {
-            self.cold_ring[pos] = KEY_NONE;
-            let (lru_bi, _) = self.buckets.iter().enumerate().min_by_key(|(_, b)| b.last_use).unwrap();
-            let old_key = self.buckets[lru_bi].key;
-            self.remove_ep_index(old_key);
-            self.orphan_idle.append(&mut self.buckets[lru_bi].ready);
-            self.orphan_idle.append(&mut self.buckets[lru_bi].pending);
-            self.init_bucket(lru_bi, key, seq);
-            return Some(lru_bi);
-        }
-        self.cold_ring[self.cold_ring_pos] = key;
-        self.cold_ring_pos = (self.cold_ring_pos + 1) & 15;
-        None
-    }
-
     #[inline]
-    fn has_swappable(&self, exclude_bi: usize) -> bool {
-        !self.orphan_idle.is_empty()
-            || self.buckets.iter().enumerate().any(|(bi, b)| bi != exclude_bi && !b.ready.is_empty())
+    fn is_cold(&self, e: &PooledSock) -> bool {
+        self.opens.wrapping_sub(e.opens) > self.pool_cap as u32 * POOL_COLD_FACTOR
     }
 
-    /// Close exactly 1 idle socket (preferring `orphan_idle`, else the oldest LRU bucket) so
-    /// pooling a new socket at `MAX_POOLED_TOTAL` has exact net fd delta = 0.
-    fn evict_one_for_swap(&mut self, exclude_bi: usize) -> bool {
-        if let Some(e) = self.orphan_idle.pop() {
-            self.close_pooled(e);
-            return true;
+    /// May a new socket for the set `si` enter the pool, in place of an idle one if that is full?
+    fn may_pool(&mut self, si: usize, full: bool) -> bool {
+        self.swap_dice = self.swap_dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let one_in = if self.reuses == 0 { POOL_UNPAID_ONE_IN } else if full { POOL_SWAP_ONE_IN } else { 1 };
+        (self.swap_dice >> 16).is_multiple_of(one_in)
+            && (!full || (self.pool[si].len() < POOL_SET_SHARE && self.pool_pending.len() < self.total_pooled))
+    }
+
+    /// Close one idle socket so the pool can take another at the cap; the caller checked that one is idle.
+    fn evict_one_for_swap(&mut self) {
+        let mut victim: Option<(u64, usize)> = None;
+        let mut seen = 0;
+        for i in 0..POOL_SETS {
+            let si = (self.pool_hand + i) & (POOL_SETS - 1);
+            let Some(e) = self.pool[si].first() else { continue };
+            if victim.is_none_or(|(t, _)| e.idle_since_ms < t) { victim = Some((e.idle_since_ms, si)); }
+            seen += 1;
+            if seen == EVICT_SAMPLES { break; }
         }
-        let victim = self.buckets.iter().enumerate()
-            .filter(|(bi, b)| *bi != exclude_bi && !b.ready.is_empty())
-            .min_by_key(|(_, b)| (b.total() <= MAX_POOLED_PER_EP, b.last_use))
-            .map(|(bi, _)| bi);
-        if let Some(bi) = victim {
-            let e = self.buckets[bi].ready.remove(0);
-            self.close_pooled(e);
-            return true;
-        }
-        false
+        let (_, si) = victim.expect("idle pooled socket");
+        self.pool_hand = (si + 1) & (POOL_SETS - 1);
+        let e = self.pool[si].remove(0);
+        self.close_pooled(e);
     }
 
     #[inline]
@@ -345,14 +246,8 @@ impl EpollEngine {
     }
 
     fn promote_pending_recycles(&mut self) {
-        if !self.has_pending {
-            return;
-        }
-        self.has_pending = false;
-        for b in &mut self.buckets {
-            if !b.pending.is_empty() {
-                b.ready.append(&mut b.pending);
-            }
+        for e in self.pool_pending.drain(..) {
+            self.pool[hash_dst(e.key, POOL_SETS)].push(e);
         }
     }
 
@@ -422,11 +317,12 @@ impl Engine for EpollEngine {
     #[inline]
     fn target_open_pooled(&mut self, key: (Ipv4Addr, u16)) -> Option<super::Target> {
         let packed = pack_dst(key);
-        let bi = self.find_bucket(packed)?;
-        let entry = self.buckets[bi].ready.pop()?;
+        let set = &mut self.pool[hash_dst(packed, POOL_SETS)];
+        let entry = set.iter().rposition(|e| e.key == packed).map(|i| set.remove(i))?;
         self.total_pooled -= 1;
-        self.touch_seq += 1;
-        self.buckets[bi].last_use = self.touch_seq;
+        self.lent += 1;
+        if !self.is_cold(&entry) { self.reuses = (self.reuses + 1).min(POOL_MAX); }
+        self.opens = self.opens.wrapping_add(1);
         self.set_slot_pooled(entry.slot, false);
         Some(super::Target::new(entry.fd, entry.slot, true, Some(key)))
     }
@@ -445,6 +341,7 @@ impl Engine for EpollEngine {
                 }
             }
         }
+        self.opens = self.opens.wrapping_add(1);
         let fd = sock::new_tcp_socket(fam)?;
         sock::set_full_local_port_range(fd, fam);
         let slot = self.alloc_sock_slot(fd);
@@ -459,46 +356,30 @@ impl Engine for EpollEngine {
 
     fn target_release(&mut self, t: super::Target, how: Release) -> Released {
         let (fd, slot, dst) = (t.fd(), t.slot(), t.dst());
+        if t.recycled() { self.lent -= 1; }
         let mut mi: Option<Option<[u32; 6]>> = None;
         let abort_if_empty = match how {
             Release::GracefulClose => false,
             Release::LingerAbort => true,
             Release::Recycle => {
-                let mut swapped = false;
-                let pooled_bi = dst.and_then(|key| {
+                if let Some(key) = dst {
                     let packed = pack_dst(key);
-                    let bi = match self.find_bucket(packed) {
-                        Some(bi) => {
-                            self.touch_seq += 1;
-                            self.buckets[bi].last_use = self.touch_seq;
-                            bi
+                    let ghost = &mut self.ghosts[hash_dst(packed, GHOST_KEYS)];
+                    let known = std::mem::replace(ghost, packed) == packed;
+                    let full = self.total_pooled + self.lent >= self.pool_cap; // never for a recycled socket: it was counted
+                    if t.recycled() || (known && self.may_pool(hash_dst(packed, POOL_SETS), full)) {
+                        let info = sock::so_meminfo(fd);
+                        mi = Some(info);
+                        if info.is_some_and(|i| sock::meminfo_recycle_ok_raw(&i, key.0)) && sock::tcp_disconnect(fd) {
+                            if full { self.evict_one_for_swap(); }
+                            if !t.recycled() { self.reuses = self.reuses.saturating_sub(1); }
+                            self.set_slot_pooled(slot, true);
+                            self.pool_pending.push(PooledSock { key: packed, fd, slot, idle_since_ms: self.cached_now_ms, opens: self.opens });
+                            self.total_pooled += 1;
+                            debug_assert!(self.total_pooled + self.lent <= self.pool_cap);
+                            return if full { Released::PooledSwapped } else { Released::Pooled };
                         }
-                        None => self.admit_cold_key(packed)?,
-                    };
-                    if self.total_pooled >= MAX_POOLED_TOTAL
-                        && ((self.buckets[bi].total() >= MAX_POOLED_PER_EP && self.orphan_idle.is_empty())
-                            || !self.has_swappable(bi))
-                    {
-                        return None;
                     }
-                    let info = sock::so_meminfo(fd);
-                    mi = Some(info);
-                    if info.is_some_and(|i| sock::meminfo_recycle_ok_raw(&i, key.0)) && sock::tcp_disconnect(fd) {
-                        if self.total_pooled >= MAX_POOLED_TOTAL {
-                            swapped = self.evict_one_for_swap(bi);
-                            debug_assert!(swapped);
-                        }
-                        Some(bi)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(bi) = pooled_bi {
-                    self.set_slot_pooled(slot, true);
-                    self.buckets[bi].pending.push(PooledSock { fd, slot, idle_since_ms: self.cached_now_ms });
-                    self.total_pooled += 1;
-                    self.has_pending = true;
-                    return if swapped { Released::PooledSwapped } else { Released::Pooled };
                 }
                 true
             }
@@ -516,6 +397,10 @@ impl Engine for EpollEngine {
         unsafe { libc::close(fd) };
         self.retire_sock_slot(slot);
         res
+    }
+
+    fn set_pool_cap(&mut self, cap: usize) {
+        self.pool_cap = cap.min(POOL_MAX);
     }
 
     fn pool_len(&self) -> usize {
@@ -543,28 +428,18 @@ impl Engine for EpollEngine {
             return 0;
         }
         let mut evicted = 0;
-        while evicted < max {
-            let Some(entry) = self.orphan_idle.pop() else { break };
-            self.close_pooled(entry);
+        while evicted < max && self.pool_pending.last().is_some_and(|e| e.idle_since_ms <= idle_before_ms) {
+            let e = self.pool_pending.pop().unwrap();
+            self.close_pooled(e);
             evicted += 1;
         }
-        for bi in 0..self.buckets.len() {
-            for pending in [false, true] {
-                let mut i = 0;
-                while evicted < max {
-                    let v = if pending { &mut self.buckets[bi].pending } else { &mut self.buckets[bi].ready };
-                    if i >= v.len() { break; }
-                    if v[i].idle_since_ms <= idle_before_ms {
-                        let entry = v.swap_remove(i);
-                        self.close_pooled(entry);
-                        evicted += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
+        for si in 0..POOL_SETS {
+            while evicted < max && self.pool[si].first().is_some_and(|e| e.idle_since_ms <= idle_before_ms || self.is_cold(e)) {
+                let e = self.pool[si].remove(0);
+                self.close_pooled(e);
+                evicted += 1;
             }
         }
-        self.evict_hook_closed += evicted;
         evicted
     }
 
@@ -651,13 +526,8 @@ impl Engine for EpollEngine {
 
 impl Drop for EpollEngine {
     fn drop(&mut self) {
-        for e in self.orphan_idle.drain(..) {
+        for e in self.pool.iter_mut().flatten().chain(&mut self.pool_pending) {
             unsafe { libc::close(e.fd) };
-        }
-        for b in &mut self.buckets {
-            for e in b.ready.drain(..).chain(b.pending.drain(..)) {
-                unsafe { libc::close(e.fd) };
-            }
         }
         for (p, _) in self.pipe_cache.drain(..) {
             sock::close_pipe(p, &self.pipe_budget);

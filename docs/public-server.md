@@ -59,7 +59,7 @@ Any option can be added or overridden after `--public` (or in a `--config` file)
   `--no-ipv6-targets`.
 - **Authentication:** `--auth-file FILE` (Wisp v2 `user:password` credentials) or `--cert-auth-key FILE` (repeatable
   ed25519 public key PEMs). Authentication requires Wisp v2; v1 clients are refused.
-- **Hide version banners:** `--no-motd --no-server-header` omits the default `finalwisp/2.0.0` Wisp v2 MOTD and HTTP
+- **Hide version banners:** `--no-motd --no-server-header` omits the default `finalwisp/2.1.0` Wisp v2 MOTD and HTTP
   `Server:` header.
 
 ## File descriptors and capacity planning

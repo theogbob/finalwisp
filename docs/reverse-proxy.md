@@ -25,7 +25,7 @@ finalwisp still sees the real address of each client.
 
    ```sh
    curl https://wisp.example.com/
-   # finalwisp/2.0.0: this is a Wisp server
+   # finalwisp/2.1.0: this is a Wisp server
    ```
 
 Clients then connect to `wss://wisp.example.com/`.

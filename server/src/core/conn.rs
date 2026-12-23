@@ -81,6 +81,12 @@ pub mod xflags {
     pub const BEHIND_PROXY: u16 = 1 << 5;
     /// Connection is tracked in `Worker::held_conns` for O(held) 250 ms pinggate expiry.
     pub const IN_HELD_LIST: u16 = 1 << 6;
+    /// The last read turn moved at least `BULK_TURN_BYTES`: the next one queues behind small frames.
+    pub const BULK_UP: u16 = 1 << 7;
+    /// `TimerKind::SndRetry` is running for this connection.
+    pub const SND_RETRY: u16 = 1 << 8;
+    /// Client leg measured at a WAN RTT (`>= WAN_MIN_RTT_US`): young responses get the small lane.
+    pub const WAN_LEG: u16 = 1 << 9;
     /// Bits that divert WS data frames down the slow path.
     pub const SLOW_WS: u16 = WAIT_INFO | WSPROXY;
 }

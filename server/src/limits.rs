@@ -31,6 +31,7 @@ const RESERVE_BASE_FDS: usize = 32; // accept/metrics/reload/DNS reserve
 const V1_UNLIMITED: u64 = 1 << 62;
 const SMALL_BUDGET_THRESHOLD: u64 = 128 * 1024 * 1024;
 const FIXED_BASE_OVERHEAD: u64 = 4 * 1024 * 1024;
+const POOLED_SOCK_BYTES: u64 = 4096; // kernel memory of one idle pooled socket (3.9 KiB measured)
 
 /// Non-`Copy`, `!needs_drop` worker-owned handle pinning a live connection's `RateTable` slots.
 #[derive(Debug, PartialEq, Eq)]
@@ -421,6 +422,8 @@ pub struct FdGate {
     fd_admission: bool,
     admit_high: usize,
     admit_low: usize,
+    /// An idle pooled socket may exist since the last `purge_due`.
+    pooled: AtomicBool,
     spare: SpareFd,
     refuse_fd_conns: AtomicU64,
     refuse_fd_streams: AtomicU64,
@@ -438,7 +441,7 @@ impl FdGate {
             state: AtomicU64::new(0), usable, workers: workers.max(1), fd_admission,
             admit_high: (usable as u64).saturating_mul(14).div_ceil(16) as usize,
             admit_low: (usable as u64).saturating_mul(13).div_ceil(16) as usize,
-            spare: SpareFd::new(),
+            pooled: AtomicBool::new(false), spare: SpareFd::new(),
             refuse_fd_conns: AtomicU64::new(0), refuse_fd_streams: AtomicU64::new(0),
             refuse_mark_conns: AtomicU64::new(0),
         }
@@ -446,8 +449,12 @@ impl FdGate {
 
     #[inline] pub fn workers(&self) -> usize { self.workers }
     #[inline] pub fn live_fds(&self) -> usize { (self.state.load(Ordering::Relaxed) & FD_COUNT_MASK) as usize }
+    #[inline] pub fn full(&self) -> bool { self.live_fds() >= self.usable }
     #[inline] pub fn admission_paused(&self) -> bool { self.fd_admission && (self.state.load(Ordering::Relaxed) & FD_PAUSED_BIT) != 0 }
     #[inline] pub fn under_pressure(&self) -> bool { let s = self.state.load(Ordering::Relaxed); (s & FD_PAUSED_BIT) != 0 || ((s & FD_COUNT_MASK) as usize) >= self.admit_low }
+    #[inline] pub fn note_pooled(&self) { if !self.pooled.load(Ordering::Relaxed) { self.pooled.store(true, Ordering::Relaxed); } }
+    /// `true` for one caller once few fds are left and idle pooled sockets may hold some: it makes every worker close them.
+    #[inline] pub fn purge_due(&self) -> bool { self.under_pressure() && self.pooled.load(Ordering::Relaxed) && self.pooled.swap(false, Ordering::AcqRel) }
     #[inline] pub fn recover_emfile(&self, lfd: RawFd) -> usize { self.spare.recover_emfile(lfd, 8) }
     #[cfg(test)]
     pub fn spare_armed(&self) -> bool { self.spare.is_armed() }
@@ -659,6 +666,7 @@ pub struct MemoryPlan {
     pub pend_conn_cap: usize,
     pub pend_stream_cap: usize,
     pub worker_zc_slots: usize,
+    pub pool_cap: usize,
     pub small_budget_caps: bool,
 }
 
@@ -728,12 +736,15 @@ impl MemoryValve {
         let scratch_bytes = workers.saturating_mul(SCRATCH_LEN);
         let pipe_pool_bytes = max_pipes.saturating_mul(pipe_bytes);
         let zc_slot_bytes = sock::zc_buf_len();
+        // Idle pooled sockets of all workers together: at most a quarter of the fds and 1/32 of the memory budget.
+        let mem_socks = if b > 0 { (b / 32 / POOLED_SOCK_BYTES) as usize } else { usize::MAX };
+        let pool_cap = (fd_usable / 4).min(mem_socks) / workers;
         if b == 0 {
             return MemoryPlan {
                 budget_bytes: 0, source_desc: self.source_desc.clone(), rate_table_bytes, scratch_bytes,
                 pipe_pool_bytes, max_pipes, block_pool_cap_blocks: cfg.block_pool_cap_blocks,
                 pend_worker_cap: cfg.pend_worker_cap, pend_conn_cap: cfg.pend_conn_cap,
-                pend_stream_cap: cfg.pend_stream_cap, worker_zc_slots: sock::ZC_WORKER_MAX_SLOTS,
+                pend_stream_cap: cfg.pend_stream_cap, worker_zc_slots: sock::ZC_WORKER_MAX_SLOTS, pool_cap,
                 small_budget_caps: false,
             };
         }
@@ -747,7 +758,7 @@ impl MemoryValve {
         MemoryPlan {
             budget_bytes: b, source_desc: self.source_desc.clone(), rate_table_bytes, scratch_bytes,
             pipe_pool_bytes, max_pipes, block_pool_cap_blocks: cap_blks,
-            pend_worker_cap: pw, pend_conn_cap: pc, pend_stream_cap: ps, worker_zc_slots,
+            pend_worker_cap: pw, pend_conn_cap: pc, pend_stream_cap: ps, worker_zc_slots, pool_cap,
             small_budget_caps: b < SMALL_BUDGET_THRESHOLD,
         }
     }
@@ -845,6 +856,7 @@ pub struct Limits {
     max_conns: usize,
     max_streams_per_conn: usize,
     worker_zc_slots: usize,
+    pool_cap: usize,
     small_budget_caps: bool,
     live_conns: AtomicUsize,
     start: Instant,
@@ -863,7 +875,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn from_parts(cfg: &Config, policy: Policy, rate_table: Option<RateTable>, fd_gate: Arc<FdGate>, memory_valve: MemoryValve, worker_zc_slots: usize, small_budget_caps: bool) -> Self {
+    fn from_parts(cfg: &Config, policy: Policy, rate_table: Option<RateTable>, fd_gate: Arc<FdGate>, memory_valve: MemoryValve, (worker_zc_slots, pool_cap, small_budget_caps): (usize, usize, bool)) -> Self {
         Self {
             policy, rate_table, fd_gate, memory_valve,
             trusted_proxies: cfg.trusted_proxies.clone().into_boxed_slice(),
@@ -872,7 +884,7 @@ impl Limits {
             proxy_unix: cfg.proxy_protocol.is_some_and(ProxyProtoMode::has_unix),
             check_unix_sentinel: cfg.listen_unix.is_some() && (cfg.has_per_ip_limits() || !cfg.trusted_proxies.is_empty()),
             real_ip_header: cfg.real_ip_header.clone().into_boxed_str(),
-            max_conns: cfg.max_conns, max_streams_per_conn: cfg.max_streams_per_conn, worker_zc_slots, small_budget_caps,
+            max_conns: cfg.max_conns, max_streams_per_conn: cfg.max_streams_per_conn, worker_zc_slots, pool_cap, small_budget_caps,
             live_conns: AtomicUsize::new(0), start: Instant::now(),
             realip_missing: AtomicU64::new(0), realip_bad: AtomicU64::new(0),
             refuse_max_conns: AtomicU64::new(0), refuse_max_streams: AtomicU64::new(0), refuse_policy: AtomicU64::new(0),
@@ -886,7 +898,7 @@ impl Limits {
     pub fn new(cfg: &Config, fd_limit: usize) -> Self {
         Self::from_parts(
             cfg, Policy::new(&cfg.effective_policy(), Vec::new()), Self::build_rate_table(cfg, 0),
-            Arc::new(FdGate::new(fd_limit, cfg.fd_admission)), MemoryValve::disabled(), sock::ZC_WORKER_MAX_SLOTS, false,
+            Arc::new(FdGate::new(fd_limit, cfg.fd_admission)), MemoryValve::disabled(), (sock::ZC_WORKER_MAX_SLOTS, usize::MAX, cfg.mem_budget.is_some_and(|b| b < SMALL_BUDGET_THRESHOLD)),
         )
     }
 
@@ -904,6 +916,7 @@ impl Limits {
 
     pub fn prepare(cfg: &mut Config) -> std::io::Result<PreparedLimits> {
         let nofile = sock::raise_nofile_ex(!cfg.no_nofile_raise);
+        sock::presize_fd_table(nofile.after_soft.min(16_384)); // 128 KiB of kernel memory
         let eff = cfg.effective_policy();
         let need_own = !eff.allow_self || matches!(cfg.sni_passthrough, Some(SniTarget::Tcp(sa)) if cfg.listen.ip().is_unspecified() && sa.port() == cfg.listen.port());
         let own = if need_own { sock::own_interface_addrs()? } else { Vec::new() };
@@ -935,7 +948,7 @@ impl Limits {
         cfg.pend_conn_cap = mem_plan.pend_conn_cap;
         cfg.pend_stream_cap = mem_plan.pend_stream_cap;
         if mem_plan.small_budget_caps { cfg.out_copy_cap = cfg.out_copy_cap.min(64 * 1024); }
-        let limits = Arc::new(Self::from_parts(cfg, policy, rate_table, fd_gate, memory_valve, mem_plan.worker_zc_slots, mem_plan.small_budget_caps));
+        let limits = Arc::new(Self::from_parts(cfg, policy, rate_table, fd_gate, memory_valve, (mem_plan.worker_zc_slots, mem_plan.pool_cap, mem_plan.small_budget_caps)));
         Ok(PreparedLimits { limits, nofile, fd_budget, mem_plan, policy_summary })
     }
 
@@ -944,6 +957,7 @@ impl Limits {
     #[inline] pub fn fd_gate(&self) -> &Arc<FdGate> { &self.fd_gate }
     #[inline] pub fn memory_valve(&self) -> &MemoryValve { &self.memory_valve }
     #[inline] pub fn worker_zc_slots(&self) -> usize { self.worker_zc_slots }
+    #[inline] pub fn pool_cap(&self) -> usize { self.pool_cap }
     #[inline] pub fn small_budget_caps(&self) -> bool { self.small_budget_caps }
     #[inline] pub fn fd_acquire(&self, count: usize) -> bool { self.fd_gate.acquire(count) }
     #[inline] pub fn fd_release(&self, count: usize) { self.fd_gate.release(count); }
@@ -1216,9 +1230,12 @@ mod tests {
         assert!(p32.worker_zc_slots > 0 && p32.worker_zc_slots <= sock::ZC_WORKER_MAX_SLOTS);
         let p0 = MemoryValve::disabled().derive_plan(&cfg, 1000, 0);
         assert_eq!(p0.worker_zc_slots, sock::ZC_WORKER_MAX_SLOTS);
+        assert_eq!((p0.pool_cap, p32.pool_cap), (250, 250), "a quarter of the fds");
+        assert_eq!(MemoryValve::disabled().derive_plan(&Config { workers: 4, ..Default::default() }, 950, 0).pool_cap, 59);
         let cfg8 = Config { workers: 8, ..Default::default() };
         let v16 = MemoryValve::with_reader(16 << 20, "test 16M".into(), MemReader::Off);
         assert_eq!(v16.derive_plan(&cfg8, 1000, 0).worker_zc_slots, 0, "tiny per-worker share must cap ZC slots to 0");
+        assert_eq!(v16.derive_plan(&cfg8, 1_000_000, 0).pool_cap, 16, "1/32 of the memory budget over 8 workers");
         let rt = RateTable::new(100_000, 4096, Some((2000, 4096)), Some((20000, 65536)));
         let mb = rt.bucket_bytes() as f64 / (1024.0 * 1024.0);
         assert!((35.0..=38.0).contains(&mb), "expected ~36.6 MiB RateTable (buckets+meta), got {mb:.2} MiB");
